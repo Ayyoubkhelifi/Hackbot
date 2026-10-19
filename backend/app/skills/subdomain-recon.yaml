@@ -1,0 +1,18 @@
+name: subdomain-recon
+goal: Enumerate subdomains of the target root domain via the registered tool chain
+preconditions:
+  - scope-allow-rule-for-root-domain
+steps:
+  - adapter: recon.subdomains
+    args:
+      tool: subfinder
+      fallback: crt.sh
+    description: Enumerate subdomains (binary or built-in crt.sh fallback)
+  - adapter: recon.live-probe
+    args:
+      tool: httpx
+    description: Probe liveness + tech fingerprint on each candidate
+verification:
+  - scope-gate-per-host
+  - dedup-into-assets
+risk_tier: A

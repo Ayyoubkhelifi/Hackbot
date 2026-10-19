@@ -1,0 +1,19 @@
+name: subdomain-takeover
+goal: Detect dangling DNS/CNAME records pointing at unclaimed third-party services
+preconditions:
+  - scope-allow-rule-for-root-domain
+steps:
+  - adapter: recon.subdomains
+    args:
+      tool: subfinder
+      fallback: crt.sh
+    description: Enumerate subdomains and resolve CNAME chains
+  - adapter: recon.live-probe
+    args:
+      tool: httpx
+    description: Fingerprint takeover signatures (NXDOMAIN, unclaimed-service pages)
+verification:
+  - scope-gate-per-host
+  - cname-chain-review
+  - service-claim-check
+risk_tier: A

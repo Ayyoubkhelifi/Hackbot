@@ -1,0 +1,17 @@
+name: sqli-error
+goal: Detect error-based SQL injection via quote-probe vs control error differential
+preconditions:
+  - endpoints-with-query-params
+steps:
+  - adapter: httpx.replay
+    args:
+      method: GET
+      url_template: "{{endpoint_url}}"
+      payload_family: quote-probe
+    description: Single-quote probe compared against a benign control request
+verification:
+  - baseline-diff
+  - reproduction
+  - error-differential
+risk_tier: C
+playbook: SQL Injection (error-based)

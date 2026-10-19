@@ -1,0 +1,353 @@
+"""Single SQLModel registry for the whole platform (modular monolith v1)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Optional
+
+from sqlmodel import Field, SQLModel
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Project(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str
+    description: str = ""
+    status: str = "active"  # active | paused | archived
+    scope_confirmed: bool = False  # human confirmed auto-parsed scope (setup flow); manual /projects attests directly
+    created_at: datetime = Field(default_factory=_now)
+
+
+class ScopeRule(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    pattern: str  # e.g. *.juiceshop.local, http://localhost:3000/api/*
+    rule_type: str  # allow | exclude
+    enabled: bool = True
+    source: str = ""  # where the scope text came from
+    created_at: datetime = Field(default_factory=_now)
+
+
+class VulnClass(SQLModel, table=True):
+    """Pluggable hackbot coverage registry — new vulns = new rows, not new engines."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str  # e.g. IDOR/BOLA
+    owasp_mapping: str = ""
+    tier: int = 3  # 1 deep | 2 assisted | 3 checklist
+    risk_level: str = "medium"  # low | medium | high
+    evidence_required_json: str = "[]"  # JSON list of required evidence kinds
+    validation_rule_ref: str = ""
+    max_auto_status: str = "needs-evidence"  # highest status automation may set
+
+
+class Asset(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    host: str
+    scheme: str = "http"
+    port: int = 0  # 0 = scheme default (80/443); explicit otherwise
+    service: str = ""  # service hint, e.g. "http:Juice Shop" (first-seen wins)
+    scope_status: str = "unknown"  # in-scope | out-of-scope | unknown
+
+
+class Endpoint(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    asset_id: int = Field(foreign_key="asset.id")
+    method: str = "GET"
+    path_template: str  # normalized, e.g. /api/orders/{id}
+    raw_path_example: str = ""
+    priority: str = ""  # "" = auto-suggested; else critical|high|normal|low (operator override)
+    first_seen_at: datetime = Field(default_factory=_now)
+    last_seen_at: datetime = Field(default_factory=_now)
+
+
+class Parameter(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    endpoint_id: int = Field(foreign_key="endpoint.id")
+    name: str
+    location: str = "query"  # query | path | body | header | cookie
+    data_type: str = "string"
+
+
+class Role(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    name: str
+    notes: str = ""
+
+
+class Exchange(SQLModel, table=True):
+    """Sanitized HTTP observation. Originals only stored if explicitly configured."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    endpoint_id: int = Field(foreign_key="endpoint.id")
+    role_id: Optional[int] = Field(default=None, foreign_key="role.id")
+    request_ref: str = ""  # artifact path / inline sanitized ref
+    response_ref: str = ""
+    source: str = "manual"  # manual | burp | zap | playwright | httpx
+    status_code: int = 0
+    created_at: datetime = Field(default_factory=_now)
+
+
+class Test(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    endpoint_id: Optional[int] = Field(default=None, foreign_key="endpoint.id")
+    test_type: str = ""
+    vuln_class_id: Optional[int] = Field(default=None, foreign_key="vulnclass.id")
+    status: str = "planned"  # planned | running | passed | failed | blocked
+    approval_tier: str = "A"  # A read-only | B low-risk | C high-risk
+    started_at: datetime = Field(default_factory=_now)
+    ended_at: Optional[datetime] = None
+
+
+class Hypothesis(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    endpoint_id: Optional[int] = Field(default=None, foreign_key="endpoint.id")
+    vuln_class_id: Optional[int] = Field(default=None, foreign_key="vulnclass.id")
+    title: str
+    category: str = ""
+    status: str = "observed"  # observed|hypothesis|needs-evidence|testing|confirmed|rejected|inconclusive|report-drafted|reviewed|closed
+    rationale: str = ""
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class Finding(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    hypothesis_id: int = Field(foreign_key="hypothesis.id")
+    severity: str = "info"  # info|low|medium|high|critical (human-reviewed)
+    impact: str = ""
+    review_status: str = "draft"  # draft | reviewed | submitted | closed
+
+
+class Evidence(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    hypothesis_id: Optional[int] = Field(default=None, foreign_key="hypothesis.id")
+    finding_id: Optional[int] = Field(default=None, foreign_key="finding.id")
+    artifact_ref: str = ""
+    kind: str = "note"  # request | response | diff | screenshot | tool-alert | note | repro-steps
+    redaction_status: str = "redacted"
+    supports: bool = True  # False = contradictory evidence
+    created_at: datetime = Field(default_factory=_now)
+
+
+class Note(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    entity_ref: str = ""
+    body: str = ""
+    created_at: datetime = Field(default_factory=_now)
+
+
+class AuditEvent(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: Optional[int] = None
+    actor: str = "researcher"
+    action: str = ""
+    target: str = ""
+    result: str = ""  # allowed | blocked | error
+    detail: str = ""
+    created_at: datetime = Field(default_factory=_now)
+
+
+class IntegrationConnection(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    kind: str = ""  # burp | zap | playwright | mcp-client | local-model
+    status: str = "disconnected"
+    settings_json: str = "{}"  # non-secret settings only
+
+
+class ProjectSettings(SQLModel, table=True):
+    """Per-project settings override. Global /settings/llm remains the default.
+
+    When use_global_llm is True (default) the project inherits the global
+    runtime/env LLM config. When False, the stored provider/key/model is used
+    for that project's agent runs. API keys are never returned raw — only
+    masked via llm.mask_key.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id", unique=True)
+    use_global_llm: bool = True
+    llm_provider: str = ""  # openai | anthropic | gemini | openrouter | none
+    llm_api_key: str = ""  # stored server-side, only ever exposed masked
+    llm_model: str = ""
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class VulnClassPlaybook(SQLModel, table=True):
+    """Operator-editable override of a built-in hacker playbook.
+
+    The registry in backend/app/playbooks/registry.py is the built-in default;
+    a row here replaces it for matching, test-plans, and the agent. Delete the
+    row to reset to default. All fields are JSON-encoded lists/dicts of plain
+    text — rendered escaped, never executed.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    vuln_class_id: int = Field(foreign_key="vulnclass.id", unique=True)
+    summary: str = ""
+    signals_json: str = "{}"  # {"paths": [...], "params": [...], "methods": [...]}
+    scenarios_json: str = "[]"  # [{id,title,steps[],payload_family,safety,evidence[]}]
+    workflow_json: str = "[]"  # [step, ...]
+    fp_checks_json: str = "[]"  # [check, ...]
+    approval: str = ""
+    trigger: str = ""  # router-card line; empty = inherit built-in
+    family: str = ""  # access-control|injection|session|client-side|config; empty = inherit
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class ReconProfile(SQLModel, table=True):
+    """HackBot recon profile: named tool-set + flags + phase order.
+
+    project_id NULL = global template (fast/thorough); otherwise per-project.
+    tools_json: {"subdomains": {"tool": "subfinder", "flags": ""}, ...}
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: Optional[int] = Field(default=None, foreign_key="project.id")
+    name: str = "custom"  # fast | thorough | custom | ...
+    tools_json: str = "{}"
+    phase_order_json: str = '["subdomains", "live", "crawl", "bruteforce", "scan"]'
+    created_at: datetime = Field(default_factory=_now)
+
+
+class Job(SQLModel, table=True):
+    """HackBot Job: every run (recon phase, skill execution, agent session).
+
+    Persisted so timelines survive restarts; the live SSE stream replays from
+    job_events. status: queued|running|paused|cancelled|completed|error.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    kind: str = "skill"  # recon | skill | agent | verify | oob
+    ref: str = ""  # skill name / recon domain / run_id
+    status: str = "queued"
+    config_json: str = "{}"
+    created_at: datetime = Field(default_factory=_now)
+    finished_at: Optional[datetime] = None
+
+
+class JobEvent(SQLModel, table=True):
+    """Persisted structured event for a Job (replayable timeline)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    job_id: int = Field(foreign_key="job.id")
+    project_id: int = Field(foreign_key="project.id")
+    type: str = "log"  # started|phase|tool_call|tool_result|progress|approval|done|error|thought
+    payload_json: str = "{}"
+    created_at: datetime = Field(default_factory=_now)
+
+
+class ChatMessage(SQLModel, table=True):
+    """Per-project persistent chat (dashboard pane or MCP-driven)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    role: str = "user"  # user | agent | system
+    content: str = ""
+    linked_job_id: Optional[int] = Field(default=None, foreign_key="job.id")
+    created_at: datetime = Field(default_factory=_now)
+
+
+class RoleCredential(SQLModel, table=True):
+    """Encrypted test-account credential for role-differential testing.
+
+    secret_enc holds a Fernet token (never plaintext). Only the backend
+    replayer/macro runner decrypts; API/MCP never return it raw.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    role_id: Optional[int] = Field(default=None, foreign_key="role.id")
+    label: str = ""  # e.g. owner / attacker / admin
+    username: str = ""
+    secret_enc: str = ""
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class LoginMacro(SQLModel, table=True):
+    """Server-side login recipe: ordered steps with {{username}}/{{password}}
+    placeholders, token extraction rule, refresh policy. Executed by the
+    backend only — agents reference it by id, never see credentials."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    name: str = ""
+    steps_json: str = "[]"  # [{method,url,body,headers}]
+    extract_json: str = "{}"  # {token_path, header_name}
+    refresh_on_401: bool = True
+    created_at: datetime = Field(default_factory=_now)
+
+
+class Flow(SQLModel, table=True):
+    """Named multi-step business flow (checkout, transfer, invite) for logic-bug work."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    name: str = ""
+    steps_json: str = "[]"  # [{endpoint_id|method+path, params, role, note}]
+    tested: bool = False
+    notes: str = ""
+    created_at: datetime = Field(default_factory=_now)
+
+
+class ProgramPolicy(SQLModel, table=True):
+    """Program-specific rules beyond allow/exclude: banned test types,
+    no-automated-scanning, protected paths (payments), data handling notes."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id", unique=True)
+    banned_test_types_json: str = "[]"  # e.g. ["sqli-time", "mass-fuzz", "dos"]
+    no_automated_scanning: bool = False
+    protected_paths_json: str = "[]"  # e.g. ["/payments/*", "/billing/*"]
+    notes: str = ""
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class KnownIssue(SQLModel, table=True):
+    """Program's disclosed/known issues for novelty checks before spending time."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    title: str = ""
+    vuln_class: str = ""
+    endpoint_pattern: str = ""
+    source: str = ""  # disclosed-report | program-note | prior-finding
+    url: str = ""
+    created_at: datetime = Field(default_factory=_now)
+
+
+class ProjectBudget(SQLModel, table=True):
+    """Token/cost guardrails per project for the API-key agent mode."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id", unique=True)
+    token_limit: int = 0  # 0 = unlimited
+    tokens_used: int = 0
+    cost_limit_usd: float = 0.0
+    cost_used_usd: float = 0.0
+    triage_model: str = ""
+    reasoning_model: str = ""
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class Watcher(SQLModel, table=True):
+    """Continuous-monitoring schedule: periodic recon + diff alerts."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    name: str = ""
+    domain: str = ""
+    interval_hours: int = 24
+    webhook_url_enc: str = ""  # encrypted alert webhook (Telegram/Discord)
+    last_checked_at: Optional[datetime] = None
+    last_summary_json: str = "{}"
+    enabled: bool = True
+    created_at: datetime = Field(default_factory=_now)

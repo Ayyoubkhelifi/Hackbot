@@ -1,0 +1,17 @@
+name: ssrf-probe
+goal: Prove server-side request forgery via OOB callback to the lab listener only
+preconditions:
+  - endpoints-with-url-params
+steps:
+  - adapter: httpx.replay
+    args:
+      method: GET
+      url_template: "{{endpoint_url}}"
+      oob: lab-listener-only
+    description: Single callback payload to the lab OOB listener (never metadata/intranet)
+verification:
+  - baseline-diff
+  - reproduction
+  - oob-callback-proof
+risk_tier: C
+playbook: SSRF

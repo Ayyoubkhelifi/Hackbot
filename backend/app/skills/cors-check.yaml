@@ -1,0 +1,16 @@
+name: cors-check
+goal: Verify whether Access-Control-Allow-Origin reflects an injected origin (real misconfig, not hardcoded ACAO)
+preconditions:
+  - live-http-endpoint
+steps:
+  - adapter: httpx.replay
+    args:
+      method: GET
+      url_template: "{{endpoint_url}}"
+      inject_origin: https://evil.example
+    description: Replay with injected Origin header and capture ACAO
+verification:
+  - baseline-diff
+  - reproduction
+  - cors-reflection-check
+risk_tier: A

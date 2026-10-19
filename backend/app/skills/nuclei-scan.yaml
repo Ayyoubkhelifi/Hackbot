@@ -1,0 +1,15 @@
+name: nuclei-scan
+goal: Run low-risk recon nuclei templates strictly inside scope and rate limits
+preconditions:
+  - scope-allow-rule-for-root-domain
+  - authorization-confirmed
+steps:
+  - adapter: recon.scan
+    args:
+      tool: nuclei
+      severity: low,medium
+    description: Recon-class templates only; no exploit or intrusive tags
+verification:
+  - scope-gate-per-host
+  - finding-triage-as-lead
+risk_tier: C

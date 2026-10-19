@@ -1,0 +1,24 @@
+name: idor-hunt
+goal: Detect object-level authorization failures on id-bearing endpoints via two-role differential replay
+preconditions:
+  - endpoints-with-id-params
+  - two-roles-configured
+steps:
+  - adapter: httpx.replay
+    args:
+      method: GET
+      url_template: "{{endpoint_url}}"
+      role: A
+    description: Baseline request as owner role
+  - adapter: httpx.replay
+    args:
+      method: GET
+      url_template: "{{endpoint_url}}"
+      role: B
+    description: Identical replay as attacker role, then diff
+verification:
+  - baseline-diff
+  - reproduction
+  - idor-sanity-check
+risk_tier: B
+playbook: IDOR/BOLA

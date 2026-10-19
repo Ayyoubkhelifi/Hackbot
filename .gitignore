@@ -1,0 +1,13 @@
+*.db
+*.db-journal
+artifacts/
+lab/eval/out/
+frontend/dist/
+frontend/node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+report.md
+.DS_Store
+.agents/skills-log.md

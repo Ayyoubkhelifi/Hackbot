@@ -1,0 +1,23 @@
+name: xss-reflected
+goal: Prove reflected XSS with benign marker first, then lab-browser render proof
+preconditions:
+  - endpoints-with-query-params
+steps:
+  - adapter: httpx.replay
+    args:
+      method: GET
+      url_template: "{{endpoint_url}}"
+      payload_family: benign-marker
+    description: Unique alphanumeric marker, no script tags yet
+  - adapter: httpx.replay
+    args:
+      method: GET
+      url_template: "{{endpoint_url}}"
+      payload_family: render-proof
+    description: Controlled render proof in the lab browser only
+verification:
+  - baseline-diff
+  - reproduction
+  - render-proof
+risk_tier: B
+playbook: Reflected XSS

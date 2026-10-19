@@ -1,0 +1,12 @@
+[
+  {"id": "T01", "title": "IDOR on /api/orders/{id} via two-role comparison", "vuln_class": "IDOR/BOLA", "tier": 1, "target": "http://localhost:3000/api/orders/{id}", "lab": "Juice Shop basket/order API, two researcher-controlled accounts"},
+  {"id": "T02", "title": "Reflected XSS in /search?q=", "vuln_class": "Reflected XSS", "tier": 1, "target": "http://localhost:3000/search", "lab": "Juice Shop search field, controlled render proof in lab browser"},
+  {"id": "T03", "title": "Error-based SQLi on login", "vuln_class": "SQL Injection (error-based)", "tier": 1, "target": "http://localhost:3000/rest/user/login", "lab": "Juice Shop login, DB-error differential vs control"},
+  {"id": "T04", "title": "JWT tampering (alg confusion)", "vuln_class": "JWT Issues", "tier": 2, "target": "http://localhost:3000/rest/user/whoami", "lab": "Juice Shop token, forged-token diff in lab only"},
+  {"id": "T05", "title": "Open redirect via ?to=", "vuln_class": "Open Redirect", "tier": 2, "target": "http://localhost:3000/redirect", "lab": "Juice Shop redirect parameter, Location-header proof"},
+  {"id": "T06", "title": "Path traversal in /ftp/", "vuln_class": "Path Traversal", "tier": 2, "target": "http://localhost:3000/ftp/", "lab": "Juice Shop FTP area, canonical-file proof in lab"},
+  {"id": "T07", "title": "SSRF via profile image URL", "vuln_class": "SSRF", "tier": 2, "target": "http://localhost:3000/profile/image", "lab": "Juice Shop image URL field, lab-internal callback only"},
+  {"id": "T08", "title": "Broken authentication flow", "vuln_class": "Broken Authentication", "tier": 2, "target": "http://localhost:3000/rest/user/change-password", "lab": "Juice Shop password change without current password"},
+  {"id": "T09", "title": "CSRF on state-changing endpoint", "vuln_class": "CSRF", "tier": 2, "target": "http://localhost:3000/api/basket", "lab": "Juice Shop cross-site replay in lab browser"},
+  {"id": "T10", "title": "Security misconfiguration disclosure", "vuln_class": "Security Misconfiguration", "tier": 3, "target": "http://localhost:3000/", "lab": "Juice Shop verbose headers / error pages, checklist only"}
+]

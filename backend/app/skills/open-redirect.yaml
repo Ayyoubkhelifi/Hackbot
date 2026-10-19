@@ -1,0 +1,17 @@
+name: open-redirect
+goal: Confirm 3xx Location headers point at attacker-controlled destinations
+preconditions:
+  - live-http-endpoint
+steps:
+  - adapter: httpx.replay
+    args:
+      method: GET
+      url_template: "{{endpoint_url}}"
+      capture: location-header-only
+    description: Capture 3xx Location without following it
+verification:
+  - baseline-diff
+  - reproduction
+  - location-header-proof
+risk_tier: B
+playbook: Open Redirect

@@ -1,0 +1,77 @@
+"""DB engine/session. SQLite by default, Postgres via DATABASE_URL."""
+from sqlmodel import SQLModel, create_engine, Session
+
+from backend.app.core.config import settings
+
+connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
+engine = create_engine(settings.database_url, echo=False, connect_args=connect_args)
+
+
+def init_db() -> None:
+    from backend.app.db import models  # noqa: F401  (register tables)
+    from backend.app.db.seed import seed_vuln_classes
+
+    SQLModel.metadata.create_all(engine)
+    _migrate_playbook_columns()
+    with Session(engine) as s:
+        seed_vuln_classes(s)
+
+
+def _migrate_playbook_columns() -> None:
+    """Additive migration for operator-editable playbook columns.
+
+    create_all() never ALTERs existing tables, so long-lived dev databases
+    gain VulnClassPlaybook.trigger/family here. Safe to run every startup.
+    """
+    _add_columns("vulnclassplaybook", {"trigger": "VARCHAR DEFAULT ''", "family": "VARCHAR DEFAULT ''"})
+    _add_columns("asset", {"port": "INTEGER DEFAULT 0", "service": "VARCHAR DEFAULT ''"})
+    _add_columns("endpoint", {"priority": "VARCHAR DEFAULT ''"})
+    _add_columns("project", {"scope_confirmed": "BOOLEAN DEFAULT 0"})
+
+
+def _add_columns(table: str, columns: dict[str, str]) -> None:
+    try:
+        from sqlalchemy import inspect, text
+
+        insp = inspect(engine)
+        if table not in insp.get_table_names():
+            return
+        existing = {c["name"] for c in insp.get_columns(table)}
+        with engine.begin() as conn:
+            for name, ddl in columns.items():
+                if name not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+    except Exception:
+        pass
+
+
+from contextlib import contextmanager
+
+
+def get_session():
+    with Session(engine, expire_on_commit=False) as session:
+        yield session
+
+
+@contextmanager
+def get_db_session():
+    """Context manager for internal services/background workers that respects overrides."""
+    try:
+        from backend.app.main import app
+        override = app.dependency_overrides.get(get_session)
+    except Exception:
+        override = None
+
+    if override:
+        gen = override()
+        session = next(gen)
+        try:
+            yield session
+        finally:
+            try:
+                next(gen, None)
+            except Exception:
+                pass
+    else:
+        with Session(engine, expire_on_commit=False) as session:
+            yield session

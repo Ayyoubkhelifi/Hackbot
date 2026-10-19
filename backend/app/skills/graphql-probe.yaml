@@ -1,0 +1,16 @@
+name: graphql-probe
+goal: Map GraphQL schema via introspection and flag over-exposed queries/mutations
+preconditions:
+  - live-http-endpoint
+steps:
+  - adapter: httpx.replay
+    args:
+      method: POST
+      url_template: "{{endpoint_url}}"
+      introspection: standard-query
+    description: Introspection query against the in-scope GraphQL endpoint
+verification:
+  - baseline-diff
+  - reproduction
+  - schema-exposure-review
+risk_tier: A

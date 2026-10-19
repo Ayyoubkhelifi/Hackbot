@@ -1,0 +1,26 @@
+name: full-recon
+goal: Run the phased recon profile (subdomains, live hosts, crawl, params, fingerprint, nuclei, fuzz) with scope gates and DB import
+preconditions:
+  - scope-allow-rule-for-root-domain
+  - authorization-confirmed
+steps:
+  - adapter: recon.subdomains
+    args:
+      tool: profile
+    description: Subdomain enumeration per active ReconProfile
+  - adapter: recon.live-probe
+    args:
+      tool: profile
+    description: Live-host probing + tech detection per profile
+  - adapter: recon.crawl
+    args:
+      tool: profile
+    description: Crawling / endpoint discovery per profile
+  - adapter: recon.scan
+    args:
+      tool: profile
+    description: Template scan (nuclei) + targeted fuzz (ffuf) per profile
+verification:
+  - scope-gate-per-host
+  - dedup-into-assets
+risk_tier: C

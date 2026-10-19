@@ -1,0 +1,19 @@
+services:
+  api:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: sqlite:///./aegisai.db
+    volumes:
+      - ./backend:/app/backend
+  juice:
+    image: bkimminich/juice-shop:latest
+    ports:
+      - "3000:3000"
+    profiles: ["lab"]
+  crapi:
+    image: owasp/crapi:latest
+    ports:
+      - "8888:8888"
+    profiles: ["lab"]
