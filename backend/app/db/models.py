@@ -177,6 +177,7 @@ class ProjectSettings(SQLModel, table=True):
     llm_provider: str = ""  # openai | anthropic | gemini | openrouter | none
     llm_api_key: str = ""  # stored server-side, only ever exposed masked
     llm_model: str = ""
+    disabled_recon_tools_json: str = "[]"
     updated_at: datetime = Field(default_factory=_now)
 
 

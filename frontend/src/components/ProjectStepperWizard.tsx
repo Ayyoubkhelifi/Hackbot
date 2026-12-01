@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 
 function allowPatternFor(target: string): string {
@@ -55,6 +55,8 @@ export function ProjectStepperWizard({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const submittingRef = useRef(false);
+  const createdPidRef = useRef<number | null>(null);
 
   useEffect(() => {
     api.vulnClasses().then((data) => {
@@ -91,25 +93,34 @@ export function ProjectStepperWizard({
   };
 
   const handleFinish = async (autoLaunch: boolean) => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     try {
       setError("");
       setBusy(true);
 
-      const oosLines = oos
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean);
+      let pid = createdPidRef.current;
+      if (pid === null) {
+        const oosLines = oos
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean);
 
-      const setupRes = await api.setupProject({
-        name: name || autoName(target),
-        target_url: target,
-        out_of_scope_patterns: oosLines,
-        focus_vuln_ids: selectedVulns,
-        enabled_tools: selectedTools,
-        notes: `Configured via Stepper Wizard with ${selectedVulns.length} focus bug classes`,
-      });
+        const setupRes = await api.setupProject({
+          name: name || autoName(target),
+          target_url: target,
+          out_of_scope_patterns: oosLines,
+          focus_vuln_ids: selectedVulns,
+          enabled_tools: selectedTools,
+          notes: `Configured via Stepper Wizard with ${selectedVulns.length} focus bug classes`,
+        });
 
-      const pid = setupRes.project.id;
+        pid = setupRes.project.id as number;
+        createdPidRef.current = pid;
+      }
+
+      // Confirm auto-generated scope rules so agent launch is authorized
+      await api.confirmScope(pid);
 
       if (autoLaunch) {
         await api.launchAgent(pid, {
@@ -124,6 +135,7 @@ export function ProjectStepperWizard({
       setError(String(err));
     } finally {
       setBusy(false);
+      submittingRef.current = false;
     }
   };
 

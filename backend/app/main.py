@@ -17,7 +17,7 @@ from backend.app.agent import event_bus, orchestrator
 from backend.app.audit.service import log as audit_log
 from backend.app.core.logging import get_logger
 from backend.app.db.models import (
-    Asset, Endpoint, Evidence, Hypothesis, Note, Parameter, Project, Role, ScopeRule, Test,
+    Asset, Endpoint, Evidence, Hypothesis, Note, Parameter, Project, ProjectSettings, Role, ScopeRule, Test,
 )
 from backend.app.db.session import get_session, init_db
 from backend.app.evidence import redaction as R
@@ -1082,17 +1082,116 @@ class ReconRunIn(BaseModel):
     authorization_confirmed: bool = False
 
 
+def _get_disabled_recon_tools(s: Session, pid: int) -> set[str]:
+    ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    if not ps or not ps.disabled_recon_tools_json:
+        return set()
+    try:
+        data = json.loads(ps.disabled_recon_tools_json)
+        return set(str(x) for x in data if isinstance(x, str))
+    except Exception:
+        return set()
+
+
+def _build_recon_availability(s: Session, pid: int) -> dict[str, Any]:
+    from backend.app.recon.tools import availability, install_hint
+
+    a = availability()
+    disabled = _get_disabled_recon_tools(s, pid)
+    for name in a["tools"]:
+        a["tools"][name]["install_hint"] = install_hint(name)
+        a["tools"][name]["active"] = name not in disabled
+    return a
+
+
 @app.get("/projects/{pid}/recon/tools")
 def recon_tools(pid: int, s: Session = Depends(get_session)):
-    """Tool availability matrix for this host (binaries, fallbacks, wordlist)."""
-    from backend.app.recon.tools import availability, install_hint
+    """Tool availability matrix for this host (binaries, fallbacks, wordlist, active state)."""
+    if not s.get(Project, pid):
+        raise HTTPException(404, "Project not found")
+    return _build_recon_availability(s, pid)
+
+
+class ReconInstallIn(BaseModel):
+    tools: list[str] = []
+    update_templates: bool = True
+
+
+@app.post("/projects/{pid}/recon/install")
+async def recon_install(pid: int, body: ReconInstallIn = ReconInstallIn(), s: Session = Depends(get_session)):
+    """Cross-platform auto-installer for missing recon binaries (Windows/Linux/macOS)."""
+    import asyncio as _asyncio
+    from backend.app.recon.install import install_missing_sync
 
     if not s.get(Project, pid):
         raise HTTPException(404, "Project not found")
-    a = availability()
-    for name in a["tools"]:
-        a["tools"][name]["install_hint"] = install_hint(name)
-    return a
+
+    await event_bus.publish(pid, "recon_stage", {"stage": "install", "tools": body.tools or "all"})
+    results = await _asyncio.to_thread(
+        install_missing_sync,
+        body.tools or None,
+        body.update_templates,
+    )
+    a = _build_recon_availability(s, pid)
+    audit_log(s, project_id=pid, actor="recon", action="recon.install", target=",".join(body.tools or ["all"]), result="done")
+    await event_bus.publish(pid, "recon_stage", {"stage": "install_done", "results": results})
+    return {"results": results, "availability": a}
+
+
+class ReconToolsListIn(BaseModel):
+    tools: list[str] = []
+
+
+@app.post("/projects/{pid}/recon/uninstall")
+async def recon_uninstall(pid: int, body: ReconToolsListIn = ReconToolsListIn(), s: Session = Depends(get_session)):
+    """Uninstall one or all user-managed recon binaries."""
+    import asyncio as _asyncio
+    from backend.app.recon.install import uninstall_tools_sync
+
+    if not s.get(Project, pid):
+        raise HTTPException(404, "Project not found")
+
+    results = await _asyncio.to_thread(uninstall_tools_sync, body.tools or None)
+    a = _build_recon_availability(s, pid)
+    audit_log(s, project_id=pid, actor="recon", action="recon.uninstall", target=",".join(body.tools or ["all"]), result="done")
+    return {"results": results, "availability": a}
+
+
+class ReconToolStateIn(BaseModel):
+    tools: list[str] = []  # empty = all tools
+    active: bool = True
+
+
+@app.post("/projects/{pid}/recon/tools/state")
+def recon_tools_state(pid: int, body: ReconToolStateIn, s: Session = Depends(get_session)):
+    """Activate or deactivate one or all recon tools for this project."""
+    from backend.app.recon.tools import TOOLS
+
+    if not s.get(Project, pid):
+        raise HTTPException(404, "Project not found")
+
+    ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    if not ps:
+        ps = ProjectSettings(project_id=pid)
+        s.add(ps)
+        s.commit()
+        s.refresh(ps)
+
+    disabled = _get_disabled_recon_tools(s, pid)
+    targets = [t for t in (body.tools or list(TOOLS.keys())) if t in TOOLS]
+    for t in targets:
+        if body.active:
+            disabled.discard(t)
+        else:
+            disabled.add(t)
+
+    ps.disabled_recon_tools_json = json.dumps(sorted(disabled))
+    ps.updated_at = datetime.now(timezone.utc)
+    s.add(ps)
+    s.commit()
+    audit_log(s, project_id=pid, actor="recon", action=f"recon.{'activate' if body.active else 'deactivate'}",
+              target=",".join(targets), result="allowed")
+    return _build_recon_availability(s, pid)
 
 
 @app.post("/projects/{pid}/recon/run")
@@ -1146,11 +1245,15 @@ async def recon_run(pid: int, body: ReconRunIn, s: Session = Depends(get_session
     async def _progress(kind: str, data: dict) -> None:
         await event_bus.publish(pid, kind, {"run_id": pipe.run_id, **data})
 
+    disabled_tools = _get_disabled_recon_tools(s, pid)
     pipe = ReconPipeline(domain=domain, stages=stages, threads=body.threads,
                          wordlist=body.wordlist, scope_check=_scope_check,
-                         ingest=_ingest, progress=_progress)
+                         ingest=_ingest, progress=_progress,
+                         disabled_tools=disabled_tools)
     RUNS[pipe.run_id] = {"run_id": pipe.run_id, "project_id": pid, "domain": domain,
                          "status": "running", "stages": stages,
+                         "current_stage": stages[0] if stages else "",
+                         "log_tail": [],
                          "started_at": datetime.now(timezone.utc).isoformat(), "summary": {}}
     audit_log(s, project_id=pid, actor="recon", action="recon.launch",
               target=f"{domain}:{pipe.run_id}", result="allowed")
@@ -1158,16 +1261,40 @@ async def recon_run(pid: int, body: ReconRunIn, s: Session = Depends(get_session
     async def _bg() -> None:
         try:
             summary = await pipe.run()
-            RUNS[pipe.run_id].update(status="completed", summary=summary,
+            RUNS[pipe.run_id].update(status="completed", current_stage="done", summary=summary,
                                      ended_at=datetime.now(timezone.utc).isoformat())
             with get_db_session() as _s:
                 audit_log(_s, project_id=pid, actor="recon", action="recon.complete",
                           target=f"{domain}:{pipe.run_id}", result="allowed")
+        except _asyncio.CancelledError:
+            RUNS[pipe.run_id].update(status="stopped", summary=dict(pipe.summary),
+                                     log_tail=pipe.log_lines[-40:],
+                                     ended_at=datetime.now(timezone.utc).isoformat())
         except Exception as ex:
-            RUNS[pipe.run_id].update(status="error", error=str(ex)[:500])
+            RUNS[pipe.run_id].update(status="error", error=str(ex)[:500],
+                                     log_tail=pipe.log_lines[-40:])
 
-    _asyncio.create_task(_bg())
+    task = _asyncio.create_task(_bg())
+    RUNS.setdefault("_tasks", {})[pipe.run_id] = task
     return RUNS[pipe.run_id]
+
+
+@app.post("/projects/{pid}/recon/runs/{run_id}/stop")
+async def recon_stop_run(pid: int, run_id: str, s: Session = Depends(get_session)):
+    from backend.app.recon.pipeline import RUNS
+
+    if not s.get(Project, pid):
+        raise HTTPException(404, "Project not found")
+    run = RUNS.get(run_id)
+    if not run or run.get("project_id") != pid:
+        raise HTTPException(404, "recon run not found")
+    task = RUNS.get("_tasks", {}).get(run_id)
+    if task and not task.done():
+        task.cancel()
+    run["status"] = "stopped"
+    run["ended_at"] = datetime.now(timezone.utc).isoformat()
+    await event_bus.publish(pid, "recon_stage", {"run_id": run_id, "stage": "stopped"})
+    return run
 
 
 @app.get("/projects/{pid}/recon/runs")
@@ -1176,7 +1303,7 @@ def recon_runs(pid: int, s: Session = Depends(get_session)):
 
     if not s.get(Project, pid):
         raise HTTPException(404, "Project not found")
-    return [r for r in RUNS.values() if r.get("project_id") == pid]
+    return [r for k, r in RUNS.items() if k != "_tasks" and isinstance(r, dict) and r.get("project_id") == pid]
 
 
 @app.get("/projects/{pid}/recon/runs/{run_id}")

@@ -19,6 +19,12 @@ export const api = {
   scopeCheck: (pid: number, url: string) =>
     req<{ decision: string; rule: string }>(`/projects/${pid}/scope-check?url=${encodeURIComponent(url)}`),
   scopeRules: (pid: number) => req<any[]>(`/projects/${pid}/scope-rules`),
+  scopeStatus: (pid: number) => req<{ project_id: number; scope_confirmed: boolean; rules: number }>(`/projects/${pid}/scope/status`),
+  confirmScope: (pid: number) =>
+    req<{ project_id: number; scope_confirmed: boolean; rules: number }>(`/projects/${pid}/scope/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ confirmed: true }),
+    }),
   addScopeRule: (pid: number, pattern: string, rule_type: string) =>
     req<any>(`/projects/${pid}/scope-rules`, { method: "POST", body: JSON.stringify({ pattern, rule_type }) }),
   endpoints: (pid: number, q = "", priority = "") =>
@@ -88,11 +94,19 @@ export const api = {
 
   // Recon pipeline (cross-platform port of recon.sh)
   reconTools: (pid: number) => req<any>(`/projects/${pid}/recon/tools`),
+  reconInstall: (pid: number, tools: string[] = []) =>
+    req<any>(`/projects/${pid}/recon/install`, { method: "POST", body: JSON.stringify({ tools, update_templates: true }) }),
+  reconUninstall: (pid: number, tools: string[] = []) =>
+    req<any>(`/projects/${pid}/recon/uninstall`, { method: "POST", body: JSON.stringify({ tools }) }),
+  reconSetToolState: (pid: number, tools: string[], active: boolean) =>
+    req<any>(`/projects/${pid}/recon/tools/state`, { method: "POST", body: JSON.stringify({ tools, active }) }),
   reconRun: (pid: number, body: { domain: string; stages?: string[]; threads?: number; wordlist?: string; authorization_confirmed: boolean }) =>
     req<any>(`/projects/${pid}/recon/run`, { method: "POST", body: JSON.stringify(body) }),
   reconRuns: (pid: number) => req<any[]>(`/projects/${pid}/recon/runs`),
   reconRunStatus: (pid: number, runId: string) =>
     req<any>(`/projects/${pid}/recon/runs/${encodeURIComponent(runId)}`),
+  reconStopRun: (pid: number, runId: string) =>
+    req<any>(`/projects/${pid}/recon/runs/${encodeURIComponent(runId)}/stop`, { method: "POST" }),
 
   // Slice 4: Integration connections
   connections: (pid: number) => req<any[]>(`/projects/${pid}/connections`),

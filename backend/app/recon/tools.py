@@ -33,10 +33,19 @@ def os_kind() -> str:
 
 def _extra_bin_dirs() -> list[Path]:
     home = Path.home()
-    dirs = [home / "go" / "bin", Path("/usr/local/go/bin"), Path("/usr/local/bin")]
+    dirs = [
+        home / ".hackbot" / "bin",
+        home / "go" / "bin",
+        Path("/usr/local/go/bin"),
+        Path("/usr/local/bin"),
+    ]
+    gobin = os.environ.get("GOBIN", "").strip()
+    if gobin:
+        dirs.insert(0, Path(gobin))
     if os_kind() == "windows":
         for cand in (
             Path(os.environ.get("USERPROFILE", str(home))) / "go" / "bin",
+            Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local"))) / "hackbot" / "bin",
             Path(r"C:\Program Files\Go\bin"),
         ):
             dirs.append(cand)

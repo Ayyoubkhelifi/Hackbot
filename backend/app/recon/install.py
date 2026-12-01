@@ -177,6 +177,158 @@ def ensure_wordlists() -> None:
     print("[+] SecLists cloned." if code == 0 else f"[!] clone failed: {out[-300:]}")
 
 
+def hackbot_bin_dir() -> Path:
+    d = Path.home() / ".hackbot" / "bin"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+GITHUB_REPOS: dict[str, str] = {
+    "subfinder": "projectdiscovery/subfinder",
+    "httpx": "projectdiscovery/httpx",
+    "katana": "projectdiscovery/katana",
+    "nuclei": "projectdiscovery/nuclei",
+    "ffuf": "ffuf/ffuf",
+}
+
+
+def install_github_release(name: str) -> tuple[bool, str]:
+    """Download prebuilt binary from GitHub Releases for Windows/macOS/Linux (no Go required)."""
+    import json as _json
+    import tarfile as _tarfile
+    import urllib.request as _url
+
+    repo = GITHUB_REPOS.get(name)
+    if not repo:
+        return False, f"No GitHub release mapping for {name}"
+
+    sysname = platform.system().lower()
+    machine = platform.machine().lower()
+    os_aliases = {
+        "windows": ("windows",),
+        "darwin": ("macos", "darwin"),
+        "linux": ("linux",),
+    }.get(sysname, ("linux",))
+    arch_aliases = {
+        "x86_64": ("amd64", "x86_64"),
+        "amd64": ("amd64", "x86_64"),
+        "aarch64": ("arm64", "aarch64"),
+        "arm64": ("arm64", "aarch64"),
+    }.get(machine, ("amd64",))
+
+    try:
+        req = _url.Request(
+            f"https://api.github.com/repos/{repo}/releases/latest",
+            headers={"User-Agent": "HackBot-Installer", "Accept": "application/vnd.github+json"},
+        )
+        with _url.urlopen(req, timeout=30) as resp:
+            release = _json.load(resp)
+    except Exception as ex:
+        return False, f"GitHub release lookup failed: {ex}"
+
+    assets = release.get("assets") or []
+    picked = None
+    for a in assets:
+        aname = (a.get("name") or "").lower()
+        if not (aname.endswith(".zip") or aname.endswith(".tar.gz")):
+            continue
+        if any(o in aname for o in os_aliases) and any(ar in aname for ar in arch_aliases):
+            picked = a
+            break
+    if not picked:
+        return False, f"No matching {sysname}/{machine} archive in {repo} latest release"
+
+    dl_url = picked["browser_download_url"]
+    tmp_arch = hackbot_bin_dir() / picked["name"]
+    target_bin = name + (".exe" if sysname == "windows" else "")
+    dest = hackbot_bin_dir() / target_bin
+
+    try:
+        _url.urlretrieve(dl_url, tmp_arch)
+        if picked["name"].lower().endswith(".zip"):
+            with zipfile.ZipFile(tmp_arch) as z:
+                member = next((m for m in z.namelist() if Path(m).name.lower() == target_bin.lower()), None)
+                if not member:
+                    return False, f"{target_bin} not found inside {picked['name']}"
+                dest.write_bytes(z.read(member))
+        else:
+            with _tarfile.open(tmp_arch, "r:gz") as tf:
+                member = next((m for m in tf.getmembers() if Path(m.name).name.lower() == target_bin.lower()), None)
+                if not member:
+                    return False, f"{target_bin} not found inside {picked['name']}"
+                fobj = tf.extractfile(member)
+                if not fobj:
+                    return False, f"Could not extract {target_bin}"
+                dest.write_bytes(fobj.read())
+        if sysname != "windows":
+            dest.chmod(0o755)
+        return True, str(dest)
+    except Exception as ex:
+        return False, f"Download/extract failed: {ex}"
+    finally:
+        try:
+            tmp_arch.unlink()
+        except OSError:
+            pass
+
+
+def install_tool_auto(name: str) -> dict[str, object]:
+    """Install a single recon tool cross-platform: existing -> GitHub release -> go install."""
+    existing = find_tool(name)
+    if existing:
+        return {"tool": name, "status": "already_installed", "path": existing}
+    ok, detail = install_github_release(name)
+    if ok:
+        return {"tool": name, "status": "installed", "method": "github_release", "path": detail}
+    if _have("go"):
+        if install_go_tool(name):
+            return {"tool": name, "status": "installed", "method": "go_install", "path": find_tool(name) or ""}
+    return {"tool": name, "status": "failed", "error": detail}
+
+
+def install_missing_sync(tools: list[str] | None = None, update_templates: bool = True) -> dict[str, object]:
+    import threading
+
+    wanted = [t for t in (tools or list(TOOLS.keys())) if t in TOOLS]
+    results = {}
+    for name in wanted:
+        results[name] = install_tool_auto(name)
+    if update_templates and find_tool("nuclei"):
+        # Run template sync in background so /recon/install returns immediately
+        threading.Thread(target=update_nuclei_templates, daemon=True).start()
+    return results
+
+
+def uninstall_tool_auto(name: str) -> dict[str, object]:
+    """Uninstall a recon binary if located in a user-writable directory."""
+    from backend.app.recon.tools import _extra_bin_dirs
+
+    path_str = find_tool(name)
+    if not path_str:
+        return {"tool": name, "status": "not_installed"}
+
+    p = Path(path_str).resolve()
+    managed_dirs = [hackbot_bin_dir().resolve(), go_bin_dir().resolve(), *(d.resolve() for d in _extra_bin_dirs())]
+    is_managed = any(p.parent == d or d in p.parents for d in managed_dirs)
+    if not is_managed:
+        return {
+            "tool": name,
+            "status": "skipped",
+            "path": str(p),
+            "error": f"System-managed binary at {p}; remove via OS package manager or deactivate instead.",
+        }
+    try:
+        p.unlink()
+        return {"tool": name, "status": "uninstalled", "path": str(p)}
+    except Exception as ex:
+        return {"tool": name, "status": "failed", "path": str(p), "error": str(ex)}
+
+
+def uninstall_tools_sync(tools: list[str] | None = None) -> dict[str, object]:
+    wanted = [t for t in (tools or list(TOOLS.keys())) if t in TOOLS]
+    return {name: uninstall_tool_auto(name) for name in wanted}
+
+
 def check() -> int:
     from backend.app.recon.tools import availability
     a = availability()

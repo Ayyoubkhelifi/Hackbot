@@ -1,17 +1,31 @@
-import { Fragment, useState, useEffect } from "react";
+import { useState, useEffect } from "react";
+import {
+  Globe,
+  Radar,
+  Upload,
+  Repeat,
+  Search,
+  AlertTriangle,
+  ShieldCheck,
+  Server,
+  Play,
+  Database,
+  RefreshCw,
+  Zap,
+} from "lucide-react";
 import { api } from "../api/client";
 import { ReconPanel } from "../components/ReconPanel";
 
 export function SurfaceAndTools({
   pid,
-  setPid,
-  projects,
+  onNavigateToOps,
 }: {
   pid: number;
-  setPid: (n: number) => void;
+  setPid?: (n: number) => void;
   projects?: { id: number; name: string }[];
+  onNavigateToOps?: () => void;
 }) {
-  const [activeSection, setActiveSection] = useState<"surface" | "import" | "replayer" | "recon">("surface");
+  const [activeSection, setActiveSection] = useState<"surface" | "recon" | "import" | "replayer">("surface");
 
   // Attack Surface state
   const [q, setQ] = useState("");
@@ -19,7 +33,6 @@ export function SurfaceAndTools({
   const [assets, setAssets] = useState<any[]>([]);
   const [attention, setAttention] = useState<any[]>([]);
   const [priorityFilter, setPriorityFilter] = useState("");
-  const [expandedId, setExpandedId] = useState<number | null>(null);
   const [scopeUrl, setScopeUrl] = useState("http://localhost:3000/api/orders/1");
   const [scopeVerdict, setScopeVerdict] = useState<{ decision: string; rule: string } | null>(null);
   const [surfaceError, setSurfaceError] = useState("");
@@ -89,8 +102,8 @@ export function SurfaceAndTools({
       let parsed: any;
       try {
         parsed = JSON.parse(trafficPayload);
-      } catch (e) {
-        throw new Error("Invalid JSON: Paste a valid JSON array or object exported from Burp, ZAP, or Nuclei.");
+      } catch {
+        throw new Error("Invalid JSON: Paste valid JSON exported from Burp, ZAP, or Nuclei.");
       }
 
       let res: any;
@@ -107,7 +120,7 @@ export function SurfaceAndTools({
       }
 
       setImportStatus(
-        `Successfully ingested from ${toolFormat.toUpperCase()}: ${res.imported_records ?? res.imported ?? 0} endpoints recorded (${res.blocked ?? 0} out-of-scope ignored).`
+        `Ingested ${toolFormat.toUpperCase()}: ${res.imported_records ?? res.imported ?? 0} endpoints recorded (${res.blocked ?? 0} out-of-scope blocked).`
       );
       setTrafficPayload("");
       loadInventory();
@@ -126,7 +139,7 @@ export function SurfaceAndTools({
       const rules = await api.scopeRules(pid);
       const allow = rules.find((r: any) => r.rule_type === "allow");
       if (!allow) {
-        setSurfaceError("Add an allow rule first in Scope & Reports tab before populating traffic.");
+        setSurfaceError("Add an allow rule first in Scope & Reports before populating traffic.");
         return;
       }
       const base = allow.pattern.replace(/\*$|\+$/, "").replace(/\/$/, "");
@@ -140,7 +153,7 @@ export function SurfaceAndTools({
         response: '{"id":1,"owner":"alice"}',
       }));
       const r = await api.importTraffic(pid, items);
-      setSurfaceNote(`Loaded ${r.imported} simulated requests. Both alice & bob observed order #1.`);
+      setSurfaceNote(`Loaded ${r.imported} simulated requests (alice & bob on /api/orders/1).`);
       loadInventory();
     } catch (e: any) {
       setSurfaceError(String(e));
@@ -166,269 +179,278 @@ export function SurfaceAndTools({
     }
   };
 
+  const sendToReplayer = (ep: any) => {
+    setReplayMethod(ep.method || "GET");
+    setReplayUrl(ep.url || ep.path_template || "");
+    setActiveSection("replayer");
+  };
+
+  const probeWithAi = async (ep: any) => {
+    try {
+      const target = `${ep.method || "GET"} ${ep.path_template || ep.url}`;
+      await api.instructAgent(
+        pid,
+        `Deeply investigate endpoint ${target} for IDOR, broken authorization, injection (SQLi/XSS/SSTI), and parameter tampering.`
+      );
+      setSurfaceNote(`AI directive queued for ${target}.`);
+      if (onNavigateToOps) onNavigateToOps();
+    } catch (e: any) {
+      setSurfaceError(`Failed to queue AI probe: ${e?.message || e}`);
+    }
+  };
+
   return (
-    <section>
-      {/* Overview Card */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-          <div>
-            <h3 style={{ margin: 0 }}>Attack Surface, Proxy Ingestion &amp; Replayer</h3>
-            <p className="section-sub" style={{ margin: "4px 0 0" }}>
-              Explore discovered endpoints, feed HTTP history from your favorite proxies (Burp Suite, OWASP ZAP, Nuclei), and re-test requests safely with automatic scope enforcement.
-            </p>
+    <div style={{ padding: "16px 20px", maxWidth: 1320, margin: "0 auto", width: "100%", display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* KPI Strip */}
+      <div className="kpi-strip">
+        <div className="kpi-card">
+          <span className="tac-label">Discovered Assets</span>
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+            <span className="kpi-value">{assets.length}</span>
+            <Server size={15} style={{ color: "var(--cyan)" }} />
           </div>
-          <span className="badge t1">
-            {rows ? `${rows.length} Endpoints Discovered` : "Loading..."}
-          </span>
+        </div>
+        <div className="kpi-card">
+          <span className="tac-label">Mapped Endpoints</span>
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+            <span className="kpi-value" style={{ color: "var(--cyan)" }}>{rows ? rows.length : 0}</span>
+            <Globe size={15} style={{ color: "var(--cyan)" }} />
+          </div>
+        </div>
+        <div className="kpi-card">
+          <span className="tac-label">Attention Radar</span>
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+            <span className="kpi-value" style={{ color: attention.length > 0 ? "var(--amber)" : "var(--emerald)" }}>
+              {attention.length}
+            </span>
+            <AlertTriangle size={15} style={{ color: attention.length > 0 ? "var(--amber)" : "var(--muted)" }} />
+          </div>
+        </div>
+        <div className="kpi-card">
+          <span className="tac-label">Scope Guard</span>
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+            <span className="mono" style={{ fontSize: 15, fontWeight: 700, color: "var(--emerald)" }}>ENFORCED</span>
+            <ShieldCheck size={15} style={{ color: "var(--emerald)" }} />
+          </div>
         </div>
       </div>
 
-      {/* Sub-navigation tabs with clear role badges */}
-      <div className="row" style={{ gap: 10, marginBottom: 16 }}>
-        <button
-          type="button"
-          className={`nav-btn${activeSection === "surface" ? " active" : ""}`}
-          style={{ width: "auto", padding: "8px 16px" }}
-          onClick={() => setActiveSection("surface")}
-        >
-          🌐 Discovered Attack Surface ({rows ? rows.length : 0})
-        </button>
-        <button
-          type="button"
-          className={`nav-btn${activeSection === "import" ? " active" : ""}`}
-          style={{ width: "auto", padding: "8px 16px" }}
-          onClick={() => setActiveSection("import")}
-        >
-          📥 Ingest Proxy Traffic (Burp / ZAP / Nuclei)
-        </button>
-        <button
-          type="button"
-          className={`nav-btn${activeSection === "replayer" ? " active" : ""}`}
-          style={{ width: "auto", padding: "8px 16px" }}
-          onClick={() => setActiveSection("replayer")}
-        >
-          🔁 Safe Request Replayer &amp; Scope Guard
-        </button>
-        <button
-          type="button"
-          className={`nav-btn${activeSection === "recon" ? " active" : ""}`}
-          style={{ width: "auto", padding: "8px 16px" }}
-          onClick={() => setActiveSection("recon")}
-        >
-          🛰️ Recon Pipeline (subfinder→nuclei)
+      {/* Sub-Navigation Bar */}
+      <div className="tac-panel" style={{ padding: "8px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <div className="row" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className={`nav-btn small${activeSection === "surface" ? " active" : ""}`}
+            onClick={() => {
+              setActiveSection("surface");
+              loadInventory();
+            }}
+          >
+            <Globe size={13} /> Surface Matrix ({rows ? rows.length : 0})
+          </button>
+          <button
+            type="button"
+            className={`nav-btn small${activeSection === "recon" ? " active" : ""}`}
+            onClick={() => setActiveSection("recon")}
+          >
+            <Radar size={13} /> Recon &amp; Categorized Findings
+          </button>
+          <button
+            type="button"
+            className={`nav-btn small${activeSection === "import" ? " active" : ""}`}
+            onClick={() => setActiveSection("import")}
+          >
+            <Upload size={13} /> Proxy Ingest (Burp / ZAP / Nuclei)
+          </button>
+          <button
+            type="button"
+            className={`nav-btn small${activeSection === "replayer" ? " active" : ""}`}
+            onClick={() => setActiveSection("replayer")}
+          >
+            <Repeat size={13} /> HTTP Replayer
+          </button>
+        </div>
+
+        <button type="button" className="ghost small" onClick={loadInventory} disabled={surfaceLoading}>
+          <RefreshCw size={12} /> Refresh
         </button>
       </div>
 
-      {/* SECTION 1: ATTACK SURFACE */}
+      {/* SECTION 1: SURFACE MATRIX */}
       {activeSection === "surface" && (
-        <div>
-          {surfaceError && <div className="alert error" role="alert">{surfaceError}</div>}
-          {surfaceNote && <div className="alert ok" role="status">{surfaceNote}</div>}
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {surfaceError && <div className="alert err">{surfaceError}</div>}
+          {surfaceNote && <div className="alert ok">{surfaceNote}</div>}
 
-          {attention.length > 0 && (
-            <div className="card" style={{ marginBottom: 16, borderColor: "var(--amber)" }}>
-              <strong style={{ fontSize: 14 }}>⚠️ Needs attention ({attention.length})</strong>
-              <p className="muted small" style={{ margin: "4px 0 8px" }}>
-                Ranked anti-forget list: uncovered critical endpoints, untested params, interesting ports, stalled hypotheses.
-              </p>
-              <ul className="small" style={{ margin: 0, paddingLeft: 18 }}>
-                {attention.slice(0, 5).map((a: any, i: number) => (
-                  <li key={i}><strong>{a.title}</strong> <span className="muted">— {a.detail}</span></li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {assets.length > 0 && (
-            <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 10, marginBottom: 16 }}>
-              {assets.map((a: any) => (
-                <div key={a.id} className="proj-card">
-                  <div className="pid">{a.scheme}://{a.display}</div>
-                  <div className="pname mono" style={{ fontSize: 13 }}>{a.service || "unknown service"}</div>
-                  <span className="muted small">
-                    {a.endpoints} endpoints
-                    {Object.entries(a.by_priority || {}).map(([p, n]) => ` · ${n} ${p}`).join("")}
-                  </span>
+          {/* Assets & Attention Split */}
+          {(assets.length > 0 || attention.length > 0) && (
+            <div style={{ display: "grid", gridTemplateColumns: attention.length > 0 && assets.length > 0 ? "1fr 1fr" : "1fr", gap: 12 }}>
+              {assets.length > 0 && (
+                <div className="tac-panel">
+                  <div className="tac-panel-header">
+                    <span className="tac-label">Host &amp; Service Topology ({assets.length})</span>
+                    <Server size={13} style={{ color: "var(--cyan)" }} />
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))", gap: 8 }}>
+                    {assets.map((a: any) => (
+                      <div
+                        key={a.id}
+                        style={{
+                          padding: "10px 12px",
+                          background: "var(--bg-void)",
+                          border: "1px solid var(--border)",
+                          borderRadius: "var(--radius-md)",
+                        }}
+                      >
+                        <div className="mono xs" style={{ color: "var(--cyan)", fontWeight: 700 }}>
+                          {a.scheme}://{a.display}
+                        </div>
+                        <div className="xs muted" style={{ marginTop: 2 }}>{a.service || "http-service"}</div>
+                        <div className="mono xs" style={{ marginTop: 6, color: "var(--text-dim)" }}>
+                          {a.endpoints} endpoints
+                          {Object.entries(a.by_priority || {}).map(([p, n]) => ` · ${n} ${p}`).join("")}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              ))}
+              )}
+
+              {attention.length > 0 && (
+                <div className="tac-panel" style={{ borderColor: "rgba(245, 158, 11, 0.35)" }}>
+                  <div className="tac-panel-header">
+                    <span className="tac-label" style={{ color: "var(--amber)" }}>
+                      Priority Blind-Spots ({attention.length})
+                    </span>
+                    <AlertTriangle size={13} style={{ color: "var(--amber)" }} />
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {attention.slice(0, 5).map((a: any, i: number) => (
+                      <div
+                        key={i}
+                        style={{
+                          padding: "7px 10px",
+                          background: "var(--bg-void)",
+                          borderRadius: "var(--radius-sm)",
+                          borderLeft: "2px solid var(--amber)",
+                        }}
+                      >
+                        <div className="small" style={{ fontWeight: 600 }}>{a.title}</div>
+                        <div className="xs muted">{a.detail}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
-          <div className="card" style={{ marginBottom: 16 }}>
-            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <strong style={{ fontSize: 14 }}>🎯 Instant Scope Pre-Flight Verification</strong>
-              <span className="muted small">Tests an arbitrary URL against the project's strict regex and wildcard scope rules.</span>
+          {/* Scope Pre-Flight + Search Controls */}
+          <div className="tac-panel" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+              <div className="row" style={{ flex: 1, minWidth: 260 }}>
+                <div style={{ position: "relative", flex: 1, display: "flex", alignItems: "center" }}>
+                  <Search size={13} style={{ position: "absolute", left: 10, color: "var(--muted)" }} />
+                  <input
+                    className="mono"
+                    style={{ width: "100%", paddingLeft: 30 }}
+                    placeholder="Filter endpoints by path, method, or host..."
+                    value={q}
+                    onChange={(e) => setQ(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && loadInventory()}
+                  />
+                </div>
+                <select value={priorityFilter} onChange={(e) => setPriorityFilter(e.target.value)} style={{ width: 120 }}>
+                  <option value="">All Priority</option>
+                  <option value="P1">P1 Critical</option>
+                  <option value="P2">P2 Medium</option>
+                  <option value="P3">P3 Low</option>
+                </select>
+                <button type="button" className="ghost small" onClick={loadInventory}>
+                  Filter
+                </button>
+              </div>
+
+              <button type="button" className="ghost small" onClick={loadDemoTraffic}>
+                <Database size={12} /> Seed Demo Traffic
+              </button>
             </div>
-            <div className="row" style={{ gap: 8, margin: 0 }}>
+
+            {/* Instant Scope Check */}
+            <div className="row" style={{ paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+              <span className="tac-label">Scope Check:</span>
               <input
                 className="mono"
-                aria-label="URL to check against scope"
+                style={{ flex: 1, minWidth: 220 }}
                 value={scopeUrl}
                 onChange={(e) => setScopeUrl(e.target.value)}
-                style={{ flex: 1 }}
-                placeholder="http://example.com/api/test"
+                placeholder="https://target.com/api/v1/users/1"
               />
-              <button onClick={handleScopeCheck}>Verify Scope</button>
+              <button type="button" className="cyan small" onClick={handleScopeCheck}>
+                Verify Scope
+              </button>
               {scopeVerdict && (
-                <span className={`badge ${scopeVerdict.decision === "allowed" ? "allowed" : "denied"}`}>
-                  {scopeVerdict.decision.toUpperCase()} via {scopeVerdict.rule}
+                <span className={`badge ${scopeVerdict.decision === "allow" ? "allowed" : "deny"}`}>
+                  {scopeVerdict.decision.toUpperCase()} ({scopeVerdict.rule})
                 </span>
               )}
             </div>
           </div>
 
-          <div className="card">
-            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-              <div>
-                <strong style={{ fontSize: 15 }}>Discovered Endpoints Inventory</strong>
-                <p className="muted small" style={{ margin: "2px 0 0" }}>
-                  Endpoints automatically extracted from web spidering, proxy feeds, and agent discovery. Dynamic IDs are folded into <code className="mono">{"{id}"}</code> templates.
-                </p>
+          {/* Endpoint Matrix Table */}
+          <div className="tac-panel" style={{ padding: 0, overflow: "hidden" }}>
+            {!rows || rows.length === 0 ? (
+              <div className="empty" style={{ border: "none", padding: 36 }}>
+                No endpoints discovered yet. Launch the Recon Pipeline, ingest Burp/ZAP traffic, or seed demo traffic.
               </div>
-              <div className="row" style={{ margin: 0, gap: 8 }}>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    loadInventory();
-                  }}
-                  style={{ display: "flex", gap: 6, margin: 0 }}
-                >
-                  <input
-                    value={q}
-                    onChange={(e) => setQ(e.target.value)}
-                    placeholder="Filter endpoints e.g. /api/users..."
-                    style={{ width: 200 }}
-                  />
-                  <select value={priorityFilter} onChange={(e) => setPriorityFilter(e.target.value)}
-                    aria-label="filter by priority" style={{ width: 110 }}>
-                    <option value="">all priorities</option>
-                    <option value="critical">critical</option>
-                    <option value="high">high</option>
-                    <option value="normal">normal</option>
-                    <option value="low">low</option>
-                  </select>
-                  <button type="submit" className="ghost">Filter</button>
-                </form>
-                <button type="button" className="ghost" onClick={loadDemoTraffic}>
-                  Load Demo Data
-                </button>
-              </div>
-            </div>
-
-            {surfaceLoading && (
-              <div aria-busy="true">
-                <div className="skeleton" />
-                <div className="skeleton" />
-                <div className="skeleton" />
-              </div>
-            )}
-
-            {!surfaceLoading && (!rows || rows.length === 0) && (
-              <div className="empty">
-                No endpoints registered yet for this target. Ingest proxy logs (Burp/ZAP) or launch the agent to crawl the site.
-              </div>
-            )}
-
-            {!surfaceLoading && rows && rows.length > 0 && (
+            ) : (
               <table>
                 <thead>
                   <tr>
                     <th>Method</th>
-                    <th>Route / Pattern</th>
+                    <th>Path / Endpoint</th>
+                    <th>Source</th>
                     <th>Priority</th>
-                    <th>Params</th>
-                    <th>Observed Count</th>
-                    <th>Status Codes</th>
-                    <th>Roles Observed</th>
-                    <th>Actions</th>
+                    <th style={{ textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r, i) => (
-                    <Fragment key={r.id || i}>
-                      <tr>
-                        <td>
-                          <span className={`badge method ${r.method?.toLowerCase()}`}>
-                            {r.method}
-                          </span>
-                        </td>
-                        <td className="mono" style={{ fontWeight: 600 }}>
-                          <span className="muted small">{r.asset ? `${r.asset} ` : ""}</span>
-                          {r.pattern || r.url}
-                          {r.hypothesis_count > 0 && (
-                            <span className="badge t1" style={{ marginLeft: 6, fontSize: 10 }}>
-                              {r.hypothesis_count} hyp
-                            </span>
-                          )}
-                        </td>
-                        <td>
-                          <span className={`badge risk-${r.priority === "critical" ? "high" : r.priority === "high" ? "medium" : "low"}`}>
-                            {r.priority || "normal"}{r.priority_override ? "*" : ""}
-                          </span>
-                        </td>
-                        <td>
-                          {(r.params || []).length > 0 ? (
-                            <button type="button" className="small ghost"
-                              onClick={() => setExpandedId(expandedId === r.id ? null : r.id)}>
-                              {r.params.length} params {expandedId === r.id ? "▴" : "▾"}
-                            </button>
-                          ) : (
-                            <span className="muted small">—</span>
-                          )}
-                        </td>
-                        <td>
-                          <span className="badge t1">{r.observed_count || 1} hits</span>
-                        </td>
-                        <td className="mono small">
-                          {r.status_codes ? r.status_codes.join(", ") : "200"}
-                        </td>
-                        <td>
-                          {r.roles_seen ? (
-                            <span className="badge">{r.roles_seen.join(", ")}</span>
-                          ) : (
-                            <span className="muted small">anonymous</span>
-                          )}
-                        </td>
-                        <td>
-                          <div className="row" style={{ margin: 0, gap: 6 }}>
-                            <button
-                              className="small ghost"
-                              onClick={() => {
-                                setReplayUrl(`http://${r.asset || ""}${r.pattern || r.url}`);
-                                setReplayMethod(r.method || "GET");
-                                setActiveSection("replayer");
-                              }}
-                            >
-                              Send to Replayer ↗
-                            </button>
-                            <select
-                              aria-label="set priority"
-                              value={r.priority_override ? r.priority : ""}
-                              onChange={(e) => handlePriority(r.id, e.target.value)}
-                              style={{ fontSize: 11, padding: "2px 4px" }}
-                            >
-                              <option value="">auto</option>
-                              <option value="critical">critical</option>
-                              <option value="high">high</option>
-                              <option value="normal">normal</option>
-                              <option value="low">low</option>
-                            </select>
-                          </div>
-                        </td>
-                      </tr>
-                      {expandedId === r.id && (r.params || []).length > 0 && (
-                        <tr>
-                          <td colSpan={8} style={{ background: "var(--panel-2)" }}>
-                            <span className="muted small">Query params on </span>
-                            <code className="mono small">{r.pattern}</code>
-                            <span className="muted small">: </span>
-                            {(r.params || []).map((p: string, j: number) => (
-                              <code key={j} className="mono small" style={{ marginRight: 6, background: "var(--bg-soft)", padding: "1px 6px", borderRadius: 4 }}>{p}</code>
-                            ))}
-                          </td>
-                        </tr>
-                      )}
-                    </Fragment>
+                  {rows.map((ep: any) => (
+                    <tr key={ep.id}>
+                      <td>
+                        <span className={`badge method ${(ep.method || "GET").toLowerCase()}`}>
+                          {ep.method || "GET"}
+                        </span>
+                      </td>
+                      <td className="mono small" style={{ color: "var(--text)" }}>
+                        {ep.path_template || ep.url}
+                      </td>
+                      <td>
+                        <span className="badge">{ep.source || "agent"}</span>
+                      </td>
+                      <td>
+                        <select
+                          value={ep.priority || ""}
+                          onChange={(e) => handlePriority(ep.id, e.target.value)}
+                          style={{ padding: "3px 7px", fontSize: 11 }}
+                        >
+                          <option value="">Auto</option>
+                          <option value="P1">P1</option>
+                          <option value="P2">P2</option>
+                          <option value="P3">P3</option>
+                        </select>
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        <div className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
+                          <button type="button" className="cyan small" onClick={() => probeWithAi(ep)} title="Tell AI to investigate this endpoint">
+                            <Zap size={11} /> Probe AI
+                          </button>
+                          <button type="button" className="ghost small" onClick={() => sendToReplayer(ep)}>
+                            <Play size={11} /> Replay
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
                   ))}
                 </tbody>
               </table>
@@ -437,143 +459,98 @@ export function SurfaceAndTools({
         </div>
       )}
 
-      {/* SECTION 2: PROXY TRAFFIC INGESTION */}
+      {/* SECTION 2: RECON PIPELINE */}
+      {activeSection === "recon" && (
+        <div className="tac-panel">
+          <ReconPanel pid={pid} />
+        </div>
+      )}
+
+      {/* SECTION 3: PROXY TRAFFIC INGEST */}
       {activeSection === "import" && (
-        <div className="card">
-          <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", marginBottom: 12 }}>
-            <div>
-              <strong style={{ fontSize: 15 }}>Security Tool &amp; Proxy Ingestion Engine</strong>
-              <p className="muted small" style={{ margin: "4px 0 0" }}>
-                Import HTTP traffic or vulnerability scan results from your external tools into Hackbot. Out-of-scope targets are automatically dropped to maintain compliance.
-              </p>
-            </div>
-            <div className="row" style={{ margin: 0, gap: 6 }}>
-              {(["burp", "zap", "nuclei"] as const).map((t) => (
+        <div className="tac-panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="tac-panel-header">
+            <span className="tac-label">Proxy &amp; Scanner Traffic Ingest</span>
+            <div className="row" style={{ gap: 6 }}>
+              {(["burp", "zap", "nuclei"] as const).map((fmt) => (
                 <button
-                  key={t}
+                  key={fmt}
                   type="button"
-                  className={`chip small${toolFormat === t ? " active" : ""}`}
-                  onClick={() => setToolFormat(t)}
+                  className={`chip${toolFormat === fmt ? " active" : ""}`}
+                  onClick={() => setToolFormat(fmt)}
                 >
-                  {t.toUpperCase()} {t === "nuclei" ? "Scan Findings" : "HTTP Proxy"}
+                  {fmt.toUpperCase()}
                 </button>
               ))}
             </div>
           </div>
 
-          <div style={{ background: "var(--panel-2)", padding: 12, borderRadius: 8, marginBottom: 14 }}>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>
-              {toolFormat === "burp" && "📋 Format: Export Burp Suite HTTP History items as JSON (or Logger++ / Burp JSON extension output)."}
-              {toolFormat === "zap" && "📋 Format: OWASP ZAP exported HTTP messages or alerts JSON array."}
-              {toolFormat === "nuclei" && "📋 Format: Nuclei CLI JSON output (-json or -jsonl) containing template execution findings."}
-            </span>
-          </div>
+          <p className="dim small" style={{ margin: 0 }}>
+            Paste exported JSON/XML from {toolFormat.toUpperCase()}. Out-of-scope URLs are automatically filtered by the
+            Scope Guard before entering the attack surface.
+          </p>
 
           <textarea
-            rows={10}
             className="mono"
-            style={{ width: "100%", fontSize: 12, marginBottom: 12 }}
-            placeholder={`Paste JSON data from ${toolFormat.toUpperCase()} here...\n[\n  {\n    "url": "http://localhost:3000/api/users/profile",\n    "method": "GET",\n    "status": 200\n  }\n]`}
+            style={{ minHeight: 200, width: "100%" }}
+            placeholder={`Paste ${toolFormat.toUpperCase()} export payload here...`}
             value={trafficPayload}
             onChange={(e) => setTrafficPayload(e.target.value)}
           />
 
-          <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <button
-              onClick={handleImportTraffic}
-              disabled={importLoading || !trafficPayload.trim()}
-              style={{ fontWeight: 600 }}
-            >
-              {importLoading ? "Ingesting..." : `Ingest from ${toolFormat.toUpperCase()} →`}
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <button type="button" onClick={handleImportTraffic} disabled={importLoading || !trafficPayload.trim()}>
+              <Upload size={13} /> {importLoading ? "Ingesting..." : `Ingest ${toolFormat.toUpperCase()} Payload`}
             </button>
-            {importStatus && (
-              <span
-                className="badge"
-                style={{
-                  color: importStatus.startsWith("Import Error") ? "var(--red)" : "var(--green)",
-                }}
-              >
-                {importStatus}
-              </span>
-            )}
+            {importStatus && <span className="mono small" style={{ color: "var(--emerald)" }}>{importStatus}</span>}
           </div>
         </div>
       )}
 
-      {/* SECTION 3: SAFE REQUEST REPLAYER */}
+      {/* SECTION 4: SAFE HTTP REPLAYER */}
       {activeSection === "replayer" && (
-        <div className="card">
-          <div style={{ marginBottom: 14 }}>
-            <strong style={{ fontSize: 15 }}>Safe Request Replayer &amp; Interceptor</strong>
-            <p className="muted small" style={{ margin: "4px 0 0" }}>
-              Manually replay or modify requests against the target. Requests strictly pass through the Scope Engine — out-of-scope targets or dangerous payloads are blocked before leaving Hackbot.
-            </p>
+        <div className="tac-panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="tac-panel-header">
+            <span className="tac-label">Scope-Guarded HTTP Request Replayer</span>
+            <span className="badge allowed">SCOPE ENFORCED</span>
           </div>
 
-          <div className="row" style={{ gap: 8, marginBottom: 12 }}>
-            <select
-              value={replayMethod}
-              onChange={(e) => setReplayMethod(e.target.value)}
-              style={{ width: 110, fontWeight: 700 }}
-            >
-              <option value="GET">GET</option>
-              <option value="POST">POST</option>
-              <option value="PUT">PUT</option>
-              <option value="DELETE">DELETE</option>
-              <option value="PATCH">PATCH</option>
+          <div className="row" style={{ gap: 8 }}>
+            <select value={replayMethod} onChange={(e) => setReplayMethod(e.target.value)} style={{ width: 100 }}>
+              {["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
             </select>
             <input
-              type="text"
               className="mono"
+              style={{ flex: 1 }}
               value={replayUrl}
               onChange={(e) => setReplayUrl(e.target.value)}
-              style={{ flex: 1 }}
-              placeholder="http://localhost:3000/api/..."
+              placeholder="http://localhost:3000/rest/basket/1"
             />
-            <button onClick={handleReplay} disabled={replayBusy} style={{ fontWeight: 600 }}>
-              {replayBusy ? "Sending..." : "Send Request ⚡"}
+            <button type="button" onClick={handleReplay} disabled={replayBusy}>
+              <Play size={13} /> {replayBusy ? "Sending..." : "Send Request"}
             </button>
           </div>
 
-          <div style={{ marginBottom: 14 }}>
-            <label className="muted small" style={{ display: "block", marginBottom: 4 }}>
-              Request Body (optional):
-            </label>
-            <textarea
-              rows={3}
-              className="mono"
-              value={replayBody}
-              onChange={(e) => setReplayBody(e.target.value)}
-              placeholder='{"username": "admin"}'
-              style={{ width: "100%", fontSize: 12 }}
-            />
-          </div>
+          <textarea
+            className="mono"
+            style={{ minHeight: 80, width: "100%" }}
+            value={replayBody}
+            onChange={(e) => setReplayBody(e.target.value)}
+            placeholder="Optional JSON / raw request body..."
+          />
 
           {replayResult && (
-            <div style={{ marginTop: 16 }}>
-              <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                <strong>Replay Response</strong>
-                {replayResult.status_code && (
-                  <span className={`badge ${replayResult.status_code < 400 ? "allowed" : "risk-high"}`}>
-                    Status: {replayResult.status_code}
-                  </span>
-                )}
-                {replayResult.blocked && (
-                  <span className="badge denied">BLOCKED BY SCOPE POLICY</span>
-                )}
-              </div>
-              <pre className="dump" style={{ maxHeight: 280 }}>
+            <div>
+              <span className="tac-label" style={{ display: "block", marginBottom: 6 }}>Response Output</span>
+              <pre className="dump" style={{ maxHeight: 340, margin: 0 }}>
                 {JSON.stringify(replayResult, null, 2)}
               </pre>
             </div>
           )}
         </div>
       )}
-
-      {/* SECTION 4: RECON PIPELINE */}
-      {activeSection === "recon" && (
-        <ReconPanel pid={pid} />
-      )}
-    </section>
+    </div>
   );
 }

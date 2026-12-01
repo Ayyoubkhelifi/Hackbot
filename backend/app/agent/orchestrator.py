@@ -140,19 +140,147 @@ class AgentOrchestrator:
         return {"ok": True, "approved": approved}
 
     async def instruct(self, project_id: int, instruction: str) -> dict[str, Any]:
-        state = self.runs.get(project_id)
-        if not state:
-            return {"error": "no active run for this project"}
         text = instruction.strip()
         if not text:
             return {"error": "instruction cannot be empty"}
 
+        state = self.runs.get(project_id)
         await event_bus.publish(project_id, "operator_instruction", {
             "instruction": text,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
-        await self._emit_thought(state, f"Operator directive: '{text}' — adapting test priority.")
+        if state:
+            await self._emit_thought(state, f"Operator directive received: '{text}' — re-orienting analysis...")
+        else:
+            await event_bus.publish(project_id, "thought", {
+                "run_id": "interactive",
+                "step": 0,
+                "thought": f"Operator directive received: '{text}' — analyzing current target context...",
+            })
+
+        # Run focused LLM analysis on the operator's directive in the background
+        asyncio.create_task(self._handle_directive_ai(project_id, text))
         return {"ok": True, "instruction": text}
+
+    async def _handle_directive_ai(self, project_id: int, directive: str) -> None:
+        """Use the configured LLM to reason about an operator directive against current project context."""
+        try:
+            from backend.app.agent.llm import get_configured_provider, query_llm
+
+            provider, _, _ = get_configured_provider(project_id=project_id)
+            with get_db_session() as s:
+                assets = s.exec(select(Asset).where(Asset.project_id == project_id)).all()
+                aids = [a.id for a in assets]
+                eps = s.exec(select(Endpoint).where(Endpoint.asset_id.in_(aids))).all() if aids else []
+                hyps = s.exec(select(Hypothesis).where(Hypothesis.project_id == project_id)).all()
+
+                ep_summary = "\n".join(f"- {e.method} {e.path_template} (priority={e.priority or 'auto'})" for e in eps[:25])
+                hyp_summary = "\n".join(f"- #{h.id} [{h.status}] {h.title} ({h.category})" for h in hyps[:15])
+
+            if provider == "none":
+                await event_bus.publish(project_id, "thought", {
+                    "run_id": "interactive",
+                    "step": 0,
+                    "thought": (
+                        f"Heuristic assessment for '{directive}': "
+                        f"Reviewing {len(eps)} mapped endpoints and {len(hyps)} hypotheses. "
+                        f"Configure an LLM key in Config for deep multi-vector chaining analysis."
+                    ),
+                })
+                return
+
+            sys_prompt = (
+                "You are an expert application security architect and bug bounty strategist assisting an authorized researcher. "
+                "Analyze the operator's directive against the mapped attack surface and existing hypotheses. "
+                "Focus on: (1) root-cause patterns, (2) how multiple weaknesses can chain together into higher-impact attack paths, "
+                "and (3) safe, deterministic verification steps (e.g. A/B differential checks, scope-guarded replays). "
+                "Keep your response concise, structured, and high-signal."
+            )
+            user_prompt = (
+                f"Operator Directive:\n{directive}\n\n"
+                f"Mapped Endpoints ({len(eps)}):\n{ep_summary or '(none yet)'}\n\n"
+                f"Existing Hypotheses ({len(hyps)}):\n{hyp_summary or '(none yet)'}"
+            )
+            reply = await query_llm(user_prompt, system_prompt=sys_prompt, project_id=project_id)
+            if reply:
+                await event_bus.publish(project_id, "thought", {
+                    "run_id": "interactive",
+                    "step": 0,
+                    "agent": provider,
+                    "thought": reply,
+                })
+        except Exception as ex:
+            await event_bus.publish(project_id, "log", {"level": "warn", "msg": f"Directive AI analysis note: {ex}"})
+
+    async def _synthesize_attack_chains(self, state: AgentRunState, provider: str) -> None:
+        """Analyze individual hypotheses together to identify multi-step attack chains."""
+        from backend.app.agent.llm import query_llm
+
+        with get_db_session() as s:
+            all_hyps = s.exec(select(Hypothesis).where(Hypothesis.project_id == state.project_id)).all()
+            if len(all_hyps) < 2:
+                return
+
+            hyp_lines = [f"- #{h.id} [{h.category}] {h.title}" for h in all_hyps[:20]]
+            cats = {h.category.lower() for h in all_hyps if h.category}
+
+            chain_title = ""
+            chain_rationale = ""
+            vectors = [h.title for h in all_hyps[:3]]
+
+            if provider != "none":
+                sys_prompt = (
+                    "You are an application security architect performing multi-vector vulnerability chaining analysis "
+                    "for an authorized assessment. Given a list of individual hypotheses, identify the highest-impact "
+                    "multi-step attack chain (how 2+ weaknesses combine). Output 2-4 concise sentences explaining the chain, "
+                    "the entry vector, the pivot, and the resulting impact."
+                )
+                reply = await query_llm(
+                    f"Individual Hypotheses:\n" + "\n".join(hyp_lines),
+                    system_prompt=sys_prompt,
+                    project_id=state.project_id,
+                )
+                if reply:
+                    chain_title = f"Chained Attack Path ({len(all_hyps)} vectors analyzed via {provider.upper()})"
+                    chain_rationale = reply
+
+            if not chain_rationale:
+                # Deterministic architectural chaining heuristic
+                if any("idor" in c or "access" in c for c in cats) and any("auth" in c or "session" in c or "info" in c for c in cats):
+                    chain_title = "Chained Path: Auth/Info Exposure -> Cross-Tenant IDOR Escalation"
+                    chain_rationale = (
+                        "Combined weak session/information exposure with object-level authorization gaps across discovered routes. "
+                        "Verify sequentially using A/B differential replay to prove cross-tenant impact."
+                    )
+                else:
+                    chain_title = f"Multi-Vector Chain across {len(cats)} Vulnerability Classes"
+                    chain_rationale = (
+                        f"Correlated {len(all_hyps)} hypotheses ({', '.join(sorted(cats)[:4])}). "
+                        "Prioritize testing shared authentication/session boundaries and parameter flows across these endpoints."
+                    )
+
+            existing = s.exec(select(Hypothesis).where(
+                Hypothesis.project_id == state.project_id,
+                Hypothesis.title == chain_title,
+            )).first()
+            if not existing:
+                ch = Hypothesis(
+                    project_id=state.project_id,
+                    title=chain_title,
+                    category="Attack Chain",
+                    rationale=chain_rationale,
+                    status="hypothesis",
+                )
+                s.add(ch)
+                s.commit()
+                s.refresh(ch)
+                await event_bus.publish(state.project_id, "attack_chain", {
+                    "id": ch.id,
+                    "title": chain_title,
+                    "vectors": vectors,
+                    "rationale": chain_rationale,
+                })
+                await self._emit_thought(state, f"Synthesized multi-vector attack chain: {chain_title}")
 
     async def _emit_thought(self, state: AgentRunState, thought: str) -> None:
         state.current_thought = thought
@@ -376,6 +504,12 @@ class AgentOrchestrator:
                                 })
 
             await self._emit_thought(state, f"Formulated {len(created_hyps)} targeted vulnerability hypotheses.")
+            await self._wait_if_paused(state)
+
+            # ------------------------------------------------------------------
+            # Phase 2.5: Multi-Vector Vulnerability Chaining Synthesis
+            # ------------------------------------------------------------------
+            await self._synthesize_attack_chains(state, provider)
             await self._wait_if_paused(state)
 
             # ------------------------------------------------------------------

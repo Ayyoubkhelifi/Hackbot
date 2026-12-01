@@ -1,4 +1,17 @@
 import { useEffect, useState } from "react";
+import {
+  Crosshair,
+  Plus,
+  Settings,
+  BookOpen,
+  Trash2,
+  ArrowUpRight,
+  Radar,
+  ShieldAlert,
+  Terminal,
+  Activity,
+  FolderGit2,
+} from "lucide-react";
 import { api } from "../api/client";
 
 interface ProjectItem {
@@ -30,23 +43,21 @@ export function ProjectsPortal({
       const list = await api.projects();
       setProjects(list);
 
-      // Fetch summary stats for each project
       const statsMap: Record<number, { endpoints: number; hypotheses: number; confirmed: number }> = {};
-      for (const p of list) {
-        try {
-          const [eps, hyps] = await Promise.all([
-            api.endpoints(p.id),
-            api.hypotheses(p.id),
-          ]);
-          statsMap[p.id] = {
-            endpoints: eps.length,
-            hypotheses: hyps.length,
-            confirmed: hyps.filter((h: any) => h.status === "confirmed").length,
-          };
-        } catch {
-          statsMap[p.id] = { endpoints: 0, hypotheses: 0, confirmed: 0 };
-        }
-      }
+      await Promise.all(
+        list.map(async (p) => {
+          try {
+            const [eps, hyps] = await Promise.all([api.endpoints(p.id), api.hypotheses(p.id)]);
+            statsMap[p.id] = {
+              endpoints: eps.length,
+              hypotheses: hyps.length,
+              confirmed: hyps.filter((h: any) => h.status === "confirmed").length,
+            };
+          } catch {
+            statsMap[p.id] = { endpoints: 0, hypotheses: 0, confirmed: 0 };
+          }
+        })
+      );
       setStats(statsMap);
     } catch (e) {
       console.error(e);
@@ -61,7 +72,7 @@ export function ProjectsPortal({
 
   const handleDelete = async (e: React.MouseEvent, pid: number) => {
     e.stopPropagation();
-    if (!confirm(`Delete project #${pid}? All attack surface and findings will be deleted.`)) return;
+    if (!confirm(`Terminate engagement #${pid}? All attack surface telemetry and findings will be purged.`)) return;
     try {
       await api.deleteProject(pid);
       loadProjects();
@@ -70,159 +81,219 @@ export function ProjectsPortal({
     }
   };
 
+  const totalEndpoints = Object.values(stats).reduce((acc, s) => acc + s.endpoints, 0);
+  const totalHypotheses = Object.values(stats).reduce((acc, s) => acc + s.hypotheses, 0);
+  const totalConfirmed = Object.values(stats).reduce((acc, s) => acc + s.confirmed, 0);
+
   return (
-    <div style={{ maxWidth: 1080, margin: "0 auto", padding: "24px 16px" }}>
-      {/* Top Welcome & Actions Header */}
-      <div className="card" style={{ marginBottom: 24, background: "linear-gradient(180deg, #111827 0%, #0d131f 100%)" }}>
-        <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 16 }}>
-          <div>
-            <div className="row" style={{ gap: 8, alignItems: "center", margin: "0 0 6px" }}>
-              <span style={{ fontSize: 22 }}>🛡️</span>
-              <h2 style={{ margin: 0, color: "var(--accent)" }}>Bug Hunter Workspace</h2>
+    <div style={{ maxWidth: 1220, margin: "0 auto", padding: "24px 20px", width: "100%" }}>
+      {/* Command Center Hero */}
+      <div
+        className="tac-panel"
+        style={{
+          marginBottom: 20,
+          background:
+            "linear-gradient(135deg, rgba(244, 63, 94, 0.08) 0%, rgba(12, 16, 25, 0.96) 45%, rgba(6, 182, 212, 0.05) 100%)",
+          borderColor: "var(--border-strong)",
+          padding: "20px 24px",
+        }}
+      >
+        <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 16 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <span className="badge risk-high">
+                <Crosshair size={11} /> OFFENSIVE OPS CENTER
+              </span>
+              <span className="badge cyan mono">AUTONOMOUS + HUMAN-IN-THE-LOOP</span>
             </div>
-            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-              Persistent, evidence-gated security research platform with strict backend scope boundaries.
+            <h1 style={{ margin: "2px 0 0", fontSize: 22, fontWeight: 800, letterSpacing: "-0.02em" }}>
+              Active Bug Bounty Engagements
+            </h1>
+            <p className="dim small" style={{ margin: 0, maxWidth: 640 }}>
+              Select a target workspace to launch autonomous recon, steer live exploit hypotheses, inspect HTTP
+              waterfalls, and verify deterministic proof.
             </p>
           </div>
 
-          <div className="row" style={{ gap: 10 }}>
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="ghost"
-              style={{ display: "flex", alignItems: "center", gap: 6 }}
-            >
-              <span>⚙️</span>
-              <span>Settings &amp; API Keys</span>
-            </button>
+          <div className="row" style={{ gap: 8 }}>
             {onOpenPlaybooks && (
-              <button
-                type="button"
-                onClick={onOpenPlaybooks}
-                className="ghost"
-                style={{ display: "flex", alignItems: "center", gap: 6 }}
-              >
-                <span>📚</span>
-                <span>Bug Playbooks</span>
+              <button type="button" className="ghost" onClick={onOpenPlaybooks}>
+                <BookOpen size={14} /> Bug Playbooks
               </button>
             )}
-            <button
-              type="button"
-              onClick={onNewProject}
-              style={{
-                background: "var(--accent)",
-                color: "#000",
-                fontWeight: 700,
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                padding: "8px 18px",
-              }}
-            >
-              <span>+</span>
-              <span>New Target Project</span>
+            <button type="button" className="ghost" onClick={onOpenSettings}>
+              <Settings size={14} /> LLM &amp; MCP Config
             </button>
+            <button type="button" onClick={onNewProject}>
+              <Plus size={14} /> New Target
+            </button>
+          </div>
+        </div>
+
+        {/* Global Telemetry KPI Strip */}
+        <div className="kpi-strip" style={{ marginTop: 18 }}>
+          <div className="kpi-card" style={{ background: "rgba(5, 7, 11, 0.55)" }}>
+            <span className="tac-label">Active Targets</span>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+              <span className="kpi-value">{projects.length}</span>
+              <FolderGit2 size={15} className="muted" />
+            </div>
+          </div>
+          <div className="kpi-card" style={{ background: "rgba(5, 7, 11, 0.55)" }}>
+            <span className="tac-label">Mapped Endpoints</span>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+              <span className="kpi-value" style={{ color: "var(--cyan)" }}>{totalEndpoints}</span>
+              <Radar size={15} style={{ color: "var(--cyan)" }} />
+            </div>
+          </div>
+          <div className="kpi-card" style={{ background: "rgba(5, 7, 11, 0.55)" }}>
+            <span className="tac-label">Active Hypotheses</span>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+              <span className="kpi-value" style={{ color: "var(--amber)" }}>{totalHypotheses}</span>
+              <Activity size={15} style={{ color: "var(--amber)" }} />
+            </div>
+          </div>
+          <div className="kpi-card" style={{ background: "rgba(5, 7, 11, 0.55)" }}>
+            <span className="tac-label">Confirmed Findings</span>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+              <span className="kpi-value" style={{ color: "var(--emerald)" }}>{totalConfirmed}</span>
+              <ShieldAlert size={15} style={{ color: "var(--emerald)" }} />
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Projects Section */}
-      <div>
-        <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-          <h3 style={{ margin: 0 }}>My Target Projects ({projects.length})</h3>
-          <span className="muted small">Click any project to enter its Live Mission Room</span>
+      {/* Targets Grid */}
+      <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
+        <span className="tac-label">Target Workspaces ({projects.length})</span>
+        <span className="muted xs mono">Click any target to enter the live cockpit</span>
+      </div>
+
+      {loading ? (
+        <div className="tac-panel" style={{ padding: 40, textAlign: "center" }}>
+          <span className="muted mono">Syncing target workspaces…</span>
         </div>
-
-        {loading ? (
-          <div className="card" style={{ padding: 40, textAlign: "center" }}>
-            <div className="muted">Loading projects...</div>
-          </div>
-        ) : projects.length === 0 ? (
-          <div className="card" style={{ padding: 48, textAlign: "center" }}>
-            <div style={{ fontSize: 42, marginBottom: 12 }}>🎯</div>
-            <h3 style={{ margin: "0 0 8px" }}>No Hunt Projects Yet</h3>
-            <p className="muted" style={{ maxWidth: 460, margin: "0 auto 20px", fontSize: 13 }}>
-              Start by adding your first authorized target URL and scope boundaries. The autonomous agent will map the attack surface and formulate verified hypotheses.
-            </p>
-            <button
-              type="button"
-              onClick={onNewProject}
-              style={{ background: "var(--accent)", color: "#000", fontWeight: 700, padding: "10px 24px" }}
-            >
-              + Create Your First Project
-            </button>
-          </div>
-        ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: 16 }}>
-            {projects.map((p) => {
-              const pstat = stats[p.id] || { endpoints: 0, hypotheses: 0, confirmed: 0 };
-              return (
-                <div
-                  key={p.id}
-                  className="card"
-                  onClick={() => onSelectProject(p.id)}
-                  style={{
-                    cursor: "pointer",
-                    transition: "transform 0.15s, border-color 0.15s",
-                    position: "relative",
-                  }}
-                  onMouseEnter={(e) => (e.currentTarget.style.borderColor = "var(--accent)")}
-                  onMouseLeave={(e) => (e.currentTarget.style.borderColor = "var(--border)")}
-                >
-                  <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", margin: "0 0 8px" }}>
-                    <div>
-                      <div className="mono small muted">Project #{p.id}</div>
-                      <h4 style={{ margin: "2px 0 0", color: "#fff", fontSize: 16 }}>{p.name}</h4>
+      ) : projects.length === 0 ? (
+        <div className="tac-panel" style={{ padding: 48, textAlign: "center" }}>
+          <Terminal size={28} style={{ color: "var(--crimson)", marginBottom: 10 }} />
+          <h3 style={{ margin: "0 0 6px" }}>No Targets Configured</h3>
+          <p className="muted small" style={{ margin: "0 0 16px" }}>
+            Initialize your first target scope to start mapping attack surfaces and running autonomous checks.
+          </p>
+          <button type="button" onClick={onNewProject}>
+            <Plus size={14} /> Initialize First Target
+          </button>
+        </div>
+      ) : (
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fill, minmax(340px, 1fr))",
+            gap: 12,
+          }}
+        >
+          {projects.map((p) => {
+            const st = stats[p.id] || { endpoints: 0, hypotheses: 0, confirmed: 0 };
+            return (
+              <div
+                key={p.id}
+                onClick={() => onSelectProject(p.id)}
+                className="tac-panel"
+                style={{
+                  cursor: "pointer",
+                  transition: "border-color 0.15s ease, transform 0.15s ease, background 0.15s ease",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.borderColor = "var(--border-crimson)";
+                  e.currentTarget.style.background = "var(--bg-elevated)";
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.borderColor = "var(--border)";
+                  e.currentTarget.style.background = "var(--bg-panel)";
+                }}
+              >
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="row" style={{ gap: 6, marginBottom: 4 }}>
+                      <span className="badge mono">ID #{p.id}</span>
+                      <span className={`badge ${st.confirmed > 0 ? "allowed" : "cyan"}`}>
+                        {st.confirmed > 0 ? `${st.confirmed} CONFIRMED` : p.status || "ACTIVE"}
+                      </span>
                     </div>
-                    <span className={`badge ${p.status === "active" ? "allowed" : "t1"}`} style={{ fontSize: 10 }}>
-                      {p.status.toUpperCase()}
-                    </span>
-                  </div>
-
-                  {/* Summary Metric Counters */}
-                  <div className="grid" style={{ gridTemplateColumns: "1fr 1fr 1fr", gap: 8, margin: "14px 0", textAlign: "center" }}>
-                    <div style={{ background: "var(--bg-soft)", padding: "6px 8px", borderRadius: 6 }}>
-                      <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: "var(--text)" }}>
-                        {pstat.endpoints}
-                      </div>
-                      <div className="muted" style={{ fontSize: 10 }}>Endpoints</div>
-                    </div>
-
-                    <div style={{ background: "var(--bg-soft)", padding: "6px 8px", borderRadius: 6 }}>
-                      <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: "var(--amber)" }}>
-                        {pstat.hypotheses}
-                      </div>
-                      <div className="muted" style={{ fontSize: 10 }}>Hypotheses</div>
-                    </div>
-
-                    <div style={{ background: "var(--bg-soft)", padding: "6px 8px", borderRadius: 6 }}>
-                      <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: pstat.confirmed > 0 ? "var(--green)" : "var(--muted)" }}>
-                        {pstat.confirmed}
-                      </div>
-                      <div className="muted" style={{ fontSize: 10 }}>Confirmed</div>
-                    </div>
-                  </div>
-
-                  {/* Footer Bar */}
-                  <div className="row" style={{ justifyContent: "space-between", alignItems: "center", margin: "12px 0 0", paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-                    <span style={{ fontSize: 12, color: "var(--accent)", fontWeight: 600 }}>
-                      Open Mission Room →
-                    </span>
-                    <button
-                      type="button"
-                      className="small ghost danger"
-                      onClick={(e) => handleDelete(e, p.id)}
-                      style={{ padding: "2px 8px", fontSize: 11 }}
+                    <h3
+                      style={{
+                        margin: 0,
+                        fontSize: 15,
+                        fontWeight: 700,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
                     >
-                      Delete
-                    </button>
+                      {p.name}
+                    </h3>
+                    {p.target_url && (
+                      <div className="mono xs muted" style={{ marginTop: 2, overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {p.target_url}
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="ghost small"
+                    title="Delete target"
+                    onClick={(e) => handleDelete(e, p.id)}
+                    style={{ padding: "5px 7px", color: "var(--muted)" }}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+
+                {/* Mini Metrics */}
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(3, 1fr)",
+                    gap: 8,
+                    padding: "8px 10px",
+                    background: "var(--bg-void)",
+                    borderRadius: "var(--radius-md)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div>
+                    <div className="tac-label" style={{ fontSize: 9 }}>Surface</div>
+                    <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: "var(--cyan)" }}>
+                      {st.endpoints}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="tac-label" style={{ fontSize: 9 }}>Hypotheses</div>
+                    <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: "var(--amber)" }}>
+                      {st.hypotheses}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="tac-label" style={{ fontSize: 9 }}>Confirmed</div>
+                    <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: "var(--emerald)" }}>
+                      {st.confirmed}
+                    </div>
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+
+                <div className="row" style={{ justifyContent: "space-between", paddingTop: 4 }}>
+                  <span className="muted xs mono">Open Live Cockpit</span>
+                  <ArrowUpRight size={14} style={{ color: "var(--crimson)" }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

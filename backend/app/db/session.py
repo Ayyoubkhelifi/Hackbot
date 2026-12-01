@@ -27,6 +27,7 @@ def _migrate_playbook_columns() -> None:
     _add_columns("asset", {"port": "INTEGER DEFAULT 0", "service": "VARCHAR DEFAULT ''"})
     _add_columns("endpoint", {"priority": "VARCHAR DEFAULT ''"})
     _add_columns("project", {"scope_confirmed": "BOOLEAN DEFAULT 0"})
+    _add_columns("projectsettings", {"disabled_recon_tools_json": "VARCHAR DEFAULT '[]'"})
 
 
 def _add_columns(table: str, columns: dict[str, str]) -> None:

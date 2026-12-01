@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import time
 import uuid
 from datetime import datetime, timezone
@@ -37,13 +38,22 @@ RUNS: dict[str, dict[str, Any]] = {}
 
 
 async def _run_cmd(*args: str, timeout: float = 300.0) -> tuple[int, str, str]:
-    """Run a binary, capture output, never raise (run_step parity)."""
-    try:
-        p = await asyncio.create_subprocess_exec(
-            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    """Run a binary cross-platform via thread-pool subprocess.run (works on Windows SelectorEventLoop)."""
+    def _exec() -> tuple[int, str, str]:
+        p = subprocess.run(
+            list(args),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
         )
-        out, err = await asyncio.wait_for(p.communicate(), timeout=timeout)
-        return p.returncode or 0, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+        return p.returncode or 0, p.stdout or "", p.stderr or ""
+
+    try:
+        return await asyncio.to_thread(_exec)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"TimeoutExpired after {timeout}s"
     except Exception as ex:
         return 127, "", f"{type(ex).__name__}: {ex}"
 
@@ -78,6 +88,7 @@ class ReconPipeline:
         ingest: Ingest | None = None,
         progress: Progress | None = None,
         run_id: str = "",
+        disabled_tools: set[str] | None = None,
     ) -> None:
         self.domain = domain.strip().lower().lstrip("*.")
         self.outdir = Path(outdir) if outdir else Path("artifacts") / "recon" / self.domain
@@ -88,14 +99,29 @@ class ReconPipeline:
         self.ingest = ingest
         self.progress = progress
         self.run_id = run_id or f"recon-{uuid.uuid4().hex[:8]}"
+        self.disabled_tools: set[str] = set(disabled_tools or ())
         self.log_lines: list[str] = []
         self.summary: dict[str, Any] = {"domain": self.domain, "run_id": self.run_id}
+
+    def _tool(self, name: str) -> str | None:
+        if name in self.disabled_tools:
+            return None
+        return find_tool(name)
 
     def log(self, level: str, msg: str) -> None:
         line = f"{_now()} [{level}] {msg}"
         self.log_lines.append(line)
+        run = RUNS.get(self.run_id)
+        if run is not None:
+            run["log_tail"] = self.log_lines[-40:]
 
     async def emit(self, kind: str, data: dict) -> None:
+        run = RUNS.get(self.run_id)
+        if run is not None and kind == "recon_stage":
+            st = data.get("stage")
+            if st in STAGES:
+                run["current_stage"] = st
+            run["summary"] = dict(self.summary)
         if self.progress:
             try:
                 await self.progress(kind, data)
@@ -116,7 +142,7 @@ class ReconPipeline:
         subs_file = self.outdir / "subdomains" / "subfinder.txt"
         all_subs = self.outdir / "subdomains" / "all_subs.txt"
         found: list[str] = []
-        binary = find_tool("subfinder")
+        binary = self._tool("subfinder")
         if binary:
             code, out, err = await _run_cmd(
                 binary, "-d", self.domain, "-silent", "-o", str(subs_file), timeout=300)
@@ -131,6 +157,7 @@ class ReconPipeline:
         seeds = sorted(set(found) | {self.domain})
         _write_lines(all_subs, seeds)
         self.summary.update(subdomains=len(seeds), subdomains_file=str(all_subs),
+                            subdomains_preview=seeds[:50],
                             subdomain_tool="subfinder" if binary else "crt.sh-fallback")
         await self.emit("recon_stage", {"stage": "subdomains", "count": len(seeds)})
         return seeds
@@ -149,7 +176,7 @@ class ReconPipeline:
             else:
                 self.log("warn", f"scope-blocked host skipped: {h}")
         self.summary["scope_blocked_hosts"] = len(seeds) - len(gated)
-        binary = find_tool("httpx")
+        binary = self._tool("httpx")
         if binary and gated:
             tmp_in = self.outdir / "subdomains" / "_httpx_in.txt"
             _write_lines(tmp_in, gated)
@@ -178,6 +205,7 @@ class ReconPipeline:
         urls = sorted({r["url"] for r in records if r.get("url")})
         _write_lines(live_urls, urls)
         self.summary.update(live_hosts=len(urls), live_file=str(live_urls),
+                            live_preview=records[:30],
                             live_tool="httpx" if binary else "httpx-lib-fallback")
         await self.emit("recon_stage", {"stage": "live", "count": len(urls)})
         if self.ingest and urls:
@@ -193,7 +221,7 @@ class ReconPipeline:
         urls_file = self.outdir / "urls" / "katana.txt"
         all_urls = self.outdir / "urls" / "all_urls.txt"
         collected: list[str] = []
-        binary = find_tool("katana")
+        binary = self._tool("katana")
         if binary and live_urls:
             tmp_in = self.outdir / "urls" / "_katana_in.txt"
             _write_lines(tmp_in, live_urls)
@@ -230,8 +258,16 @@ class ReconPipeline:
                          [u for u in kept if "api" in u.lower()])
             _write_lines(self.outdir / "urls" / "params.txt",
                          [u for u in kept if "=" in u and "?" in u])
-        self.summary.update(urls=len(kept), urls_file=str(all_urls),
-                            crawl_tool="katana" if binary else "shallow-fallback")
+        self.summary.update(
+            urls=len(kept),
+            urls_file=str(all_urls),
+            urls_preview=kept[:100],
+            api_endpoints=[u for u in kept if "api" in u.lower()][:100],
+            admin_panels=[u for u in kept if "admin" in u.lower()][:100],
+            param_urls=[u for u in kept if "=" in u and "?" in u][:100],
+            interesting_extensions=_read_lines(self.outdir / "urls" / "interesting_extensions.txt")[:100],
+            crawl_tool="katana" if binary else "shallow-fallback",
+        )
         await self.emit("recon_stage", {"stage": "crawl", "count": len(kept)})
         if self.ingest and kept:
             res = await self.ingest([{"url": u, "method": "GET", "source": "recon-crawl"} for u in kept[:500]])
@@ -242,7 +278,7 @@ class ReconPipeline:
     async def stage_bruteforce(self, live_urls: list[str]) -> dict[str, int]:
         out_dir = self.outdir / "ffuf"
         out_dir.mkdir(parents=True, exist_ok=True)
-        binary = find_tool("ffuf")
+        binary = self._tool("ffuf")
         hits = 0
         ran = 0
         if not binary:
@@ -253,6 +289,7 @@ class ReconPipeline:
             self.log("warn", "no wordlist (seclists/bundled) — ffuf skipped")
             self.summary.update(ffuf="skipped:no-wordlist")
             return {"ran": 0, "hits": 0}
+        ffuf_hits: list[dict] = []
         for host in live_urls[:10]:  # cap like the .sh keeps it fast
             ok, _ = await self._scope_allows(host)
             if not ok:
@@ -272,6 +309,7 @@ class ReconPipeline:
                 for r in data.get("results", []):
                     if int(r.get("status", 404)) in (200, 204, 301, 302, 307, 401, 403):
                         hits += 1
+                        ffuf_hits.append({"url": r.get("url", ""), "status": int(r.get("status", 0)), "length": r.get("length", 0)})
                         if self.ingest:
                             await self.ingest([{"url": r.get("url", ""), "method": "GET",
                                                 "source": "recon-ffuf",
@@ -279,7 +317,7 @@ class ReconPipeline:
                                                 "response": f"ffuf hit length={r.get('length', 0)}"}])
             except (OSError, ValueError):
                 continue
-        self.summary.update(ffuf={"ran": ran, "hits": hits, "wordlist": self.wordlist_label})
+        self.summary.update(ffuf={"ran": ran, "hits": hits, "wordlist": self.wordlist_label, "items": ffuf_hits[:100]})
         await self.emit("recon_stage", {"stage": "bruteforce", "ran": ran, "hits": hits})
         return {"ran": ran, "hits": hits}
 
@@ -288,7 +326,7 @@ class ReconPipeline:
         out_txt = self.outdir / "scans" / "nuclei_results.txt"
         out_jsonl = self.outdir / "scans" / "nuclei_results.jsonl"
         out_txt.parent.mkdir(parents=True, exist_ok=True)
-        binary = find_tool("nuclei")
+        binary = self._tool("nuclei")
         if not binary:
             self.log("warn", "nuclei missing — stage skipped (no safe built-in fallback)")
             self.summary.update(nuclei="skipped:no-binary")
@@ -322,7 +360,7 @@ class ReconPipeline:
             f"[{f.get('info', {}).get('severity', '?')}] {f.get('template-id', '?')} {f.get('host', '')}{f.get('matched-at', '')}"
             for f in findings
         ])
-        self.summary.update(nuclei={"findings": len(findings), "file": str(out_jsonl)})
+        self.summary.update(nuclei={"findings": len(findings), "file": str(out_jsonl), "items": findings[:100]})
         await self.emit("recon_stage", {"stage": "scan", "findings": len(findings)})
         if self.ingest and findings:
             from backend.app.integrations.nuclei import parse_nuclei_export
@@ -364,6 +402,7 @@ class ReconPipeline:
         )
         (self.outdir / "logs" / "recon.log").write_text("\n".join(self.log_lines) + "\n", encoding="utf-8")
         self.summary["summary_file"] = str(summary_file)
+        self.summary["log_tail"] = self.log_lines[-40:]
         self.log("info", f"recon complete in {dur}s")
         await self.emit("recon_done", {"summary": self.summary})
         return self.summary
