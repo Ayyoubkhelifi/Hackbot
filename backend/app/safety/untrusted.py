@@ -14,11 +14,13 @@ it do not trust the agent, compromised or not.
 from __future__ import annotations
 
 import re
+import secrets
 
 from backend.app.evidence.redaction import redact_text
 
 UNTRUSTED_OPEN = "<UNTRUSTED-TOOL-OUTPUT>"
 UNTRUSTED_CLOSE = "</UNTRUSTED-TOOL-OUTPUT>"
+_NONCE_FENCE_RE = re.compile(r"<<<(?:END_)?UNTRUSTED_OUTPUT_[a-f0-9]+>>>", re.IGNORECASE)
 
 _INSTRUCTION_PATTERNS = [
     r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions",
@@ -53,14 +55,29 @@ def scan_for_instructions(text: str) -> list[str]:
     return hits
 
 
+def strip_untrusted_fences(text: str) -> str:
+    """Remove any embedded untrusted fence markers before hashing or re-wrapping."""
+    return _NONCE_FENCE_RE.sub("", text or "")
+
+
 def sanitize_for_llm(text: str, source: str = "tool") -> dict:
-    """Redact secrets, truncate, wrap in untrusted delimiters, flag injections."""
+    """Redact secrets, truncate, wrap in per-call nonce delimiters, flag injections."""
     clean, _ops = redact_text(text or "")
+    clean = strip_untrusted_fences(clean)
     truncated = clean[:MAX_LLM_CHARS]
     hits = scan_for_instructions(truncated)
-    wrapped = f"{UNTRUSTED_OPEN} source={source}\n{truncated}\n{UNTRUSTED_CLOSE}"
-    return {"content": wrapped, "source": source, "untrusted": True,
-            "redacted": bool(_ops), "injection_flags": hits}
+    nonce = secrets.token_hex(8)
+    open_tag = f"<<<UNTRUSTED_OUTPUT_{nonce} source={source}>>>"
+    close_tag = f"<<<END_UNTRUSTED_OUTPUT_{nonce}>>>"
+    wrapped = f"{open_tag}\n{truncated}\n{close_tag}"
+    return {
+        "content": wrapped,
+        "source": source,
+        "nonce": nonce,
+        "untrusted": True,
+        "redacted": bool(_ops),
+        "injection_flags": hits,
+    }
 
 
 def assert_no_secrets(text: str) -> None:

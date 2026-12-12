@@ -76,6 +76,12 @@ try:
 except Exception as _e:  # pragma: no cover
     logger.warning(f"hardening router not mounted: {_e}")
 
+try:
+    from backend.app.artex_features import router as _artex_router
+    app.include_router(_artex_router)
+except Exception as _e:  # pragma: no cover
+    logger.warning(f"artex_features router not mounted: {_e}")
+
 
 def J(o):
     """Serialize SQLModel rows (FastAPI returns {} for table objects on some versions)."""

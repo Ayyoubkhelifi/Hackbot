@@ -780,6 +780,13 @@ class AgentOrchestrator:
 
             discovered_count = 0
             surface_observations: list[dict[str, Any]] = []
+            from backend.app.agent.guards import FailLoopDetector, PollLoopDetector
+            from backend.app.integrations.rate_limiter import rate_limiter
+            from backend.app.safety.untrusted import sanitize_for_llm
+
+            fail_guard = FailLoopDetector(threshold=3)
+            poll_guard = PollLoopDetector(threshold=4)
+
             async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
                 for path in candidate_paths:
                     await self._wait_if_paused(state)
@@ -796,22 +803,31 @@ class AgentOrchestrator:
                         })
                         continue
 
-                    # Safe GET request within scope
+                    # Safe GET request within scope (governed by noise profile + guards)
                     try:
+                        host_key = urlparse(target_url).hostname or ""
+                        await rate_limiter.acquire(state.project_id, host=host_key)
                         t0 = datetime.now(timezone.utc)
                         resp = await client.get(target_url)
                         latency_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
+                        rate_limiter.record_status(host_key, resp.status_code)
+                        fail_guard.record_result("http_get", {"url": target_url}, str(resp.status_code), is_error=False)
+                        if poll_alert := poll_guard.record_poll("http_get", {"url": target_url}, (resp.text or "")[:300]):
+                            await self._emit_thought(state, poll_alert.message)
+                            break
 
                         interesting_headers = {
                             k: v for k, v in resp.headers.items()
                             if k.lower() in ("server", "x-powered-by", "content-type", "access-control-allow-origin", "set-cookie", "location")
                         }
+                        safe_snip = sanitize_for_llm((resp.text or "")[:300], source=target_url)
                         surface_observations.append({
                             "method": "GET",
                             "url": target_url,
                             "status": resp.status_code,
                             "headers": interesting_headers,
-                            "snippet": (resp.text or "")[:300],
+                            "snippet": safe_snip["content"],
+                            "injection_flags": safe_snip["injection_flags"],
                         })
 
                         await event_bus.publish(state.project_id, "http_exchange", {

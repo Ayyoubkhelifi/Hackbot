@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ShieldAlert, Lightbulb, Check, X, Zap, CheckCircle2, Paperclip, Link2, HelpCircle, Ban, Layers } from "lucide-react";
+import { ShieldAlert, Lightbulb, Check, X, Zap, CheckCircle2, Paperclip, Link2, HelpCircle, Ban, Layers, RotateCw, Fingerprint } from "lucide-react";
 import { api } from "../api/client";
 import { PageHeader } from "../components/PageHeader";
 
@@ -34,6 +34,7 @@ export function FindingsWorkspace({
   const [evidenceNote, setEvidenceNote] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [poeQuote, setPoeQuote] = useState("");
 
   const loadData = async () => {
     try {
@@ -339,10 +340,25 @@ export function FindingsWorkspace({
               </div>
 
               <div className="row" style={{ gap: 10, justifyContent: "space-between", flexWrap: "wrap" }}>
-                <div className="row" style={{ gap: 10 }}>
+                <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
                   <span className="badge violet">
                     {checklist?.vuln_class || selectedHypObj?.category || "Vulnerability class"}
                   </span>
+                  {selectedHypObj?.poe_level && selectedHypObj.poe_level !== "none" && (
+                    <span className={`badge ${selectedHypObj.poe_level === "verified" ? "allowed" : "cyan"}`}>
+                      POE: {selectedHypObj.poe_level.toUpperCase()}
+                    </span>
+                  )}
+                  {selectedHypObj?.retest_status && (
+                    <span className={`badge ${selectedHypObj.retest_status === "fixed" ? "allowed" : "risk-high"}`}>
+                      Retest: {selectedHypObj.retest_status}
+                    </span>
+                  )}
+                  {selectedHypObj?.fingerprint && (
+                    <span className="mono xs dim" title={selectedHypObj.fingerprint}>
+                      {selectedHypObj.fingerprint.slice(0, 14)}…
+                    </span>
+                  )}
                   <span className="mono xs dim">
                     {!checklist
                       ? "Loading evidence…"
@@ -356,7 +372,45 @@ export function FindingsWorkspace({
                     </span>
                   )}
                 </div>
-                <div className="row" style={{ gap: 6 }}>
+                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={busy}
+                    onClick={async () => {
+                      try {
+                        setBusy(true);
+                        const res = await api.retestHypothesis(selectedHyp, poeQuote.trim() ? [poeQuote.trim()] : []);
+                        setAiNote(`Retest result: ${res.retest_status} (${res.reason})`);
+                        await loadData();
+                      } catch (e: any) {
+                        setAiNote(`Retest failed: ${e?.message || e}`);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <RotateCw size={12} /> Retest
+                  </button>
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={busy}
+                    onClick={async () => {
+                      try {
+                        setBusy(true);
+                        const res = await api.fingerprintHypothesis(selectedHyp);
+                        setAiNote(res.fingerprint ? `Fingerprint: ${res.fingerprint} (${res.duplicates?.length || 0} duplicates)` : "Could not extract enough axes for fingerprint.");
+                        await loadData();
+                      } catch (e: any) {
+                        setAiNote(`Fingerprint failed: ${e?.message || e}`);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <Fingerprint size={12} /> Fingerprint
+                  </button>
                   <button type="button" className="small emerald" onClick={handleAutoVerify} disabled={busy}>
                     <CheckCircle2 size={12} /> Auto-verify with AI
                   </button>
@@ -364,6 +418,36 @@ export function FindingsWorkspace({
                     <Zap size={12} /> Investigate with AI
                   </button>
                 </div>
+              </div>
+
+              <div className="row" style={{ gap: 8 }}>
+                <input
+                  type="text"
+                  className="mono small"
+                  style={{ flex: 1 }}
+                  value={poeQuote}
+                  onChange={(e) => setPoeQuote(e.target.value)}
+                  placeholder="Verbatim evidence quote to verify against bound HTTP exchange…"
+                />
+                <button
+                  type="button"
+                  className="small"
+                  disabled={busy || !poeQuote.trim()}
+                  onClick={async () => {
+                    try {
+                      setBusy(true);
+                      const res = await api.verifyHypothesisPoe(selectedHyp, null, [poeQuote.trim()]);
+                      setAiNote(`POE level: ${res.poe_level} (matched: ${res.matched?.length || 0}, missing: ${res.missing?.length || 0})`);
+                      await loadData();
+                    } catch (e: any) {
+                      setAiNote(`POE check failed: ${e?.message || e}`);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Verify POE Quote
+                </button>
               </div>
 
               {aiNote && <div className="alert ok mono xs">{aiNote}</div>}

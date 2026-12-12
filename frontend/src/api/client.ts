@@ -179,5 +179,71 @@ export const api = {
     req<{ valid: boolean; message?: string; error?: string }>(`/projects/${pid}/settings/llm/test`, { method: "POST", body: JSON.stringify(body) }),
   deleteProjectLlm: (pid: number) =>
     req<any>(`/projects/${pid}/settings/llm`, { method: "DELETE" }),
+
+  // ARTEX-parity: Noise Governor, Traffic Store / HAR / Replay, POE / Retest, Coverage Ledger, Intercept Rules
+  getNoiseProfile: (pid: number) => req<any>(`/projects/${pid}/noise-profile`),
+  setNoiseProfile: (pid: number, profile: string) =>
+    req<any>(`/projects/${pid}/noise-profile`, { method: "PUT", body: JSON.stringify({ profile }) }),
+
+  listTraffic: (pid: number, params: { q?: string; method?: string; status_code?: number; limit?: number } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.q) sp.set("q", params.q);
+    if (params.method) sp.set("method", params.method);
+    if (params.status_code) sp.set("status_code", String(params.status_code));
+    if (params.limit) sp.set("limit", String(params.limit));
+    const qs = sp.toString();
+    return req<{ total: number; items: any[] }>(`/projects/${pid}/traffic${qs ? `?${qs}` : ""}`);
+  },
+  getTrafficDetail: (pid: number, eid: number) => req<any>(`/projects/${pid}/traffic/${eid}`),
+  importHar: (pid: number, har: any) =>
+    req<any>(`/projects/${pid}/traffic/import-har`, { method: "POST", body: JSON.stringify({ har }) }),
+  exportHar: (pid: number) => req<any>(`/projects/${pid}/traffic/export-har`),
+  replayExchange: (pid: number, eid: number) =>
+    req<any>(`/projects/${pid}/traffic/${eid}/replay`, { method: "POST" }),
+
+  verifyHypothesisPoe: (hid: number, exchange_id: number | null, quotes: string[]) =>
+    req<any>(`/hypotheses/${hid}/poe-verify`, { method: "POST", body: JSON.stringify({ exchange_id, quotes }) }),
+  fingerprintHypothesis: (hid: number) =>
+    req<any>(`/hypotheses/${hid}/fingerprint`, { method: "POST" }),
+  retestHypothesis: (hid: number, quotes: string[] = []) =>
+    req<any>(`/hypotheses/${hid}/retest`, { method: "POST", body: JSON.stringify({ quotes }) }),
+
+  getCoverageLedger: (pid: number) => req<any>(`/projects/${pid}/coverage/ledger`),
+  recordCoverageLedger: (pid: number, body: { surface: string; risk_area: string; outcome: string; evidence?: string; reason?: string }) =>
+    req<any>(`/projects/${pid}/coverage/ledger`, { method: "POST", body: JSON.stringify(body) }),
+
+  listInterceptRules: (pid: number) => req<{ items: any[] }>(`/projects/${pid}/intercept-rules`),
+  createInterceptRule: (pid: number, body: { name: string; match_type: string; pattern: string; action: string }) =>
+    req<any>(`/projects/${pid}/intercept-rules`, { method: "POST", body: JSON.stringify(body) }),
+  deleteInterceptRule: (pid: number, rid: number) =>
+    req<any>(`/projects/${pid}/intercept-rules/${rid}`, { method: "DELETE" }),
+
+  // Phase 1-4 ARTEX-parity+: Snapshots, Browser Takeover, Exploration Graph, Chain Todos, LLM Records, Side-Question, Rewrite Rules, Archives
+  createSnapshot: (hid: number, exchange_id: number | null = null, role = "supporting") =>
+    req<any>(`/hypotheses/${hid}/snapshot`, { method: "POST", body: JSON.stringify({ exchange_id, role }) }),
+  listSnapshots: (hid: number) => req<{ items: any[] }>(`/hypotheses/${hid}/snapshots`),
+
+  browserStatus: (pid: number) => req<any>(`/projects/${pid}/browser/status`),
+  browserTakeover: (pid: number, reason = "manual_auth") =>
+    req<any>(`/projects/${pid}/browser/takeover`, { method: "POST", body: JSON.stringify({ reason }) }),
+  browserHandback: (pid: number) =>
+    req<any>(`/projects/${pid}/browser/handback`, { method: "POST" }),
+
+  getExplorationGraph: (pid: number) => req<{ nodes: any[]; edges: any[] }>(`/projects/${pid}/exploration/graph`),
+  getFindingLineage: (pid: number, nodeId: number) =>
+    req<{ nodes: any[]; edges: any[] }>(`/projects/${pid}/exploration/lineage/${nodeId}`),
+  listChainTodos: (pid: number) => req<{ items: any[] }>(`/projects/${pid}/chain-todos`),
+
+  getLlmRecords: (pid: number) => req<any>(`/projects/${pid}/llm-records`),
+  askSideQuestion: (pid: number, question: string) =>
+    req<any>(`/projects/${pid}/side-question`, { method: "POST", body: JSON.stringify({ question }) }),
+
+  listRewriteRules: (pid: number) => req<{ items: any[] }>(`/projects/${pid}/rewrite-rules`),
+  createRewriteRule: (pid: number, body: { name?: string; host_pattern?: string; path_pattern?: string; method?: string; target: string; key: string; value: string }) =>
+    req<any>(`/projects/${pid}/rewrite-rules`, { method: "POST", body: JSON.stringify(body) }),
+  deleteRewriteRule: (pid: number, rid: number) =>
+    req<any>(`/projects/${pid}/rewrite-rules/${rid}`, { method: "DELETE" }),
+
+  exportArchive: (pid: number) => req<any>(`/projects/${pid}/archive`),
 };
 

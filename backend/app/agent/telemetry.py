@@ -43,17 +43,32 @@ class AsyncEventBus:
         
         return payload
 
-    async def subscribe(self, project_id: int, replay_history: bool = True) -> AsyncIterator[dict[str, Any]]:
-        """Subscribe to live project telemetry, optionally replaying recent history."""
+    async def subscribe(
+        self,
+        project_id: int,
+        replay_history: bool = True,
+        since_id: str = "",
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Subscribe to live project telemetry, optionally replaying recent history or from since_id."""
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1000)
-        
+
         # Register queue
         self._subscribers[project_id].add(q)
 
         try:
-            # Replay recent history first
+            # Replay recent history first (or only events after since_id)
             if replay_history and project_id in self._history:
-                for past_event in list(self._history[project_id]):
+                history_list = list(self._history[project_id])
+                if since_id:
+                    seen = False
+                    for idx, item in enumerate(history_list):
+                        if item.get("id") == since_id:
+                            history_list = history_list[idx + 1 :]
+                            seen = True
+                            break
+                    if not seen:
+                        history_list = history_list[-20:]
+                for past_event in history_list:
                     yield past_event
 
             # Yield new live events

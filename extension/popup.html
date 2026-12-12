@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font-family: system-ui, sans-serif; width: 280px; padding: 12px; background: #0f172a; color: #e2e8f0; }
+    label { display: block; font-size: 11px; color: #94a3b8; margin-top: 8px; }
+    input { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 2px; background: #1e293b; border: 1px solid #334155; color: #f8fafc; border-radius: 4px; }
+    button { margin-top: 12px; width: 100%; padding: 8px; border: 0; border-radius: 4px; font-weight: 600; cursor: pointer; background: #10b981; color: #052e16; }
+    button.stop { background: #ef4444; color: #fff; }
+    #status { margin-top: 8px; font-size: 11px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <strong>HackBot Traffic Capture</strong>
+  <label>HackBot API URL</label>
+  <input id="apiUrl" value="http://127.0.0.1:8000" />
+  <label>Project ID</label>
+  <input id="projectId" type="number" value="1" />
+  <label>API Key (optional)</label>
+  <input id="apiKey" type="password" placeholder="X-API-Key" />
+  <button id="toggle">Start Capture</button>
+  <div id="status">Idle</div>
+  <script src="popup.js"></script>
+</body>
+</html>

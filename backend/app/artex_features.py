@@ -1,0 +1,885 @@
+"""ARTEX-parity & superiority endpoints for HackBot:
+- Target Noise Governor (profiles + scanner flags)
+- Traffic Store search, HAR 1.2 import/export, and direct Exchange replay
+- POE verbatim quote verification, SHA-256 finding fingerprinting, and Retest loop
+- Coverage Ledger (surface x risk_area outcomes + gap tracking)
+- Interception Rules (string, regex, argv_prefix)
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlmodel import Session, select
+
+from backend.app.agent.guards import evaluate_interception
+from backend.app.audit.service import log as audit_log
+from backend.app.db.models import (
+    Asset,
+    CoverageEntry,
+    Endpoint,
+    Evidence,
+    Exchange,
+    Hypothesis,
+    InterceptRule,
+    Project,
+    ProjectSettings,
+    VulnClass,
+)
+from backend.app.db.session import get_session
+from backend.app.evidence.fingerprint import compute_finding_fingerprint
+from backend.app.evidence.poe import evaluate_retest_outcome, verify_verbatim_quotes
+from backend.app.integrations.har import _parse_stored_request, export_har, import_har
+from backend.app.integrations.noise_profile import (
+    NOISE_PROFILES,
+    VALID_PROFILE_NAMES,
+    get_noise_profile,
+    scanner_flags,
+)
+from backend.app.integrations.replayer import safe_replay_request
+from backend.app.prioritization.coverage_ledger import compute_coverage_ledger, record_coverage_entry
+
+router = APIRouter()
+
+
+def _require_project(s: Session, pid: int) -> Project:
+    p = s.get(Project, pid)
+    if not p:
+        raise HTTPException(404, "project not found")
+    return p
+
+
+# ---------- 1. Noise Governor ----------
+class NoiseProfileIn(BaseModel):
+    profile: str
+
+
+@router.get("/projects/{pid}/noise-profile")
+def get_project_noise_profile(pid: int, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    active_name = (ps.noise_profile if ps and ps.noise_profile else "balanced")
+    p = get_noise_profile(active_name)
+    return {
+        "project_id": pid,
+        "active": p.name,
+        "profile": {
+            "name": p.name,
+            "rps": p.rps,
+            "burst": p.burst,
+            "max_per_host": p.max_per_host,
+            "jitter_ms": p.jitter_ms,
+            "backoff_base_s": p.backoff_base_s,
+        },
+        "scanner_flags": scanner_flags(p.name),
+        "available": list(VALID_PROFILE_NAMES),
+        "profiles": {
+            k: {
+                "rps": v.rps,
+                "burst": v.burst,
+                "max_per_host": v.max_per_host,
+                "jitter_ms": v.jitter_ms,
+                "backoff_base_s": v.backoff_base_s,
+            }
+            for k, v in NOISE_PROFILES.items()
+        },
+    }
+
+
+@router.put("/projects/{pid}/noise-profile")
+def set_project_noise_profile(pid: int, body: NoiseProfileIn, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    name = (body.profile or "").strip().lower()
+    if name not in VALID_PROFILE_NAMES:
+        raise HTTPException(400, f"invalid noise profile '{body.profile}'; expected one of {VALID_PROFILE_NAMES}")
+    ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    if not ps:
+        ps = ProjectSettings(project_id=pid, noise_profile=name)
+        s.add(ps)
+    else:
+        ps.noise_profile = name
+        ps.updated_at = datetime.now(timezone.utc)
+        s.add(ps)
+    audit_log(s, project_id=pid, actor="operator", action="noise_profile.update", target=name, result="allowed")
+    s.commit()
+    return get_project_noise_profile(pid, s)
+
+
+# ---------- 2. Traffic Store, HAR Import/Export & Replay ----------
+class HarImportIn(BaseModel):
+    har: dict[str, Any]
+    max_entries: int = 2000
+
+
+@router.get("/projects/{pid}/traffic")
+def list_traffic(
+    pid: int,
+    q: str = "",
+    method: str = "",
+    status_code: int = 0,
+    source: str = "",
+    limit: int = 100,
+    offset: int = 0,
+    s: Session = Depends(get_session),
+):
+    _require_project(s, pid)
+    rows = s.exec(
+        select(Exchange, Endpoint, Asset)
+        .join(Endpoint, Exchange.endpoint_id == Endpoint.id)
+        .join(Asset, Endpoint.asset_id == Asset.id)
+        .where(Asset.project_id == pid)
+        .order_by(Exchange.id.desc())
+    ).all()
+
+    method_f = method.strip().upper()
+    source_f = source.strip().lower()
+    q_f = q.strip().lower()
+
+    matched: list[dict[str, Any]] = []
+    for exch, ep, asset in rows:
+        if method_f and ep.method.upper() != method_f:
+            continue
+        if status_code and exch.status_code != status_code:
+            continue
+        if source_f and (exch.source or "").lower() != source_f:
+            continue
+        url = f"{asset.scheme}://{asset.host}" + (f":{asset.port}" if asset.port else "") + (ep.raw_path_example or ep.path_template)
+        if q_f:
+            hay = f"{url} {exch.request_ref} {exch.response_ref}".lower()
+            if q_f not in hay:
+                continue
+        matched.append({
+            "id": exch.id,
+            "endpoint_id": ep.id,
+            "method": ep.method,
+            "url": url,
+            "host": asset.host,
+            "path_template": ep.path_template,
+            "status_code": exch.status_code,
+            "source": exch.source,
+            "request_preview": (exch.request_ref or "")[:300],
+            "response_preview": (exch.response_ref or "")[:300],
+            "created_at": exch.created_at.isoformat() if exch.created_at else None,
+        })
+
+    total = len(matched)
+    page = matched[offset : offset + max(1, min(limit, 500))]
+    return {"total": total, "items": page}
+
+
+@router.get("/projects/{pid}/traffic/export-har")
+def export_project_har(
+    pid: int,
+    q: str = "",
+    method: str = "",
+    status_code: int = 0,
+    limit: int = 1000,
+    s: Session = Depends(get_session),
+):
+    _require_project(s, pid)
+    return export_har(s, pid, limit=limit, method=method, status_code=status_code, q=q)
+
+
+@router.post("/projects/{pid}/traffic/import-har")
+def import_project_har(pid: int, body: HarImportIn, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    try:
+        res = import_har(s, pid, body.har, max_entries=min(max(1, body.max_entries), 2000))
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))
+    audit_log(
+        s,
+        project_id=pid,
+        actor="operator",
+        action="traffic.import_har",
+        target=f"imported={res['imported']}",
+        result="allowed",
+    )
+    return res
+
+
+@router.get("/projects/{pid}/traffic/{eid}")
+def get_traffic_detail(pid: int, eid: int, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    row = s.exec(
+        select(Exchange, Endpoint, Asset)
+        .join(Endpoint, Exchange.endpoint_id == Endpoint.id)
+        .join(Asset, Endpoint.asset_id == Asset.id)
+        .where(Asset.project_id == pid, Exchange.id == eid)
+    ).first()
+    if not row:
+        raise HTTPException(404, "exchange not found")
+    exch, ep, asset = row
+    url = f"{asset.scheme}://{asset.host}" + (f":{asset.port}" if asset.port else "") + (ep.raw_path_example or ep.path_template)
+    return {
+        "id": exch.id,
+        "endpoint_id": ep.id,
+        "method": ep.method,
+        "url": url,
+        "host": asset.host,
+        "path_template": ep.path_template,
+        "status_code": exch.status_code,
+        "source": exch.source,
+        "request_ref": exch.request_ref,
+        "response_ref": exch.response_ref,
+        "created_at": exch.created_at.isoformat() if exch.created_at else None,
+    }
+
+
+@router.post("/projects/{pid}/traffic/{eid}/replay")
+async def replay_stored_exchange(pid: int, eid: int, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    row = s.exec(
+        select(Exchange, Endpoint, Asset)
+        .join(Endpoint, Exchange.endpoint_id == Endpoint.id)
+        .join(Asset, Endpoint.asset_id == Asset.id)
+        .where(Asset.project_id == pid, Exchange.id == eid)
+    ).first()
+    if not row:
+        raise HTTPException(404, "exchange not found")
+    exch, ep, asset = row
+    fallback_url = f"{asset.scheme}://{asset.host}" + (f":{asset.port}" if asset.port else "") + (ep.raw_path_example or ep.path_template)
+    method, url, headers, req_body = _parse_stored_request(exch.request_ref, ep.method, fallback_url)
+    return await safe_replay_request(
+        project_id=pid,
+        url=url,
+        method=method,
+        headers=headers or None,
+        body=req_body,
+    )
+
+
+# ---------- 3. POE Quote Verification, Fingerprinting & Retest ----------
+class PoeVerifyIn(BaseModel):
+    exchange_id: Optional[int] = None
+    quotes: list[str] = []
+
+
+class RetestIn(BaseModel):
+    exchange_id: Optional[int] = None
+    quotes: list[str] = []
+    auto_mark_fixed: bool = True
+
+
+def _resolve_hypothesis_exchange(s: Session, hyp: Hypothesis, exchange_id: int | None) -> tuple[Exchange, Endpoint, Asset] | None:
+    if exchange_id:
+        row = s.exec(
+            select(Exchange, Endpoint, Asset)
+            .join(Endpoint, Exchange.endpoint_id == Endpoint.id)
+            .join(Asset, Endpoint.asset_id == Asset.id)
+            .where(Asset.project_id == hyp.project_id, Exchange.id == exchange_id)
+        ).first()
+        if row:
+            return row
+    if hyp.endpoint_id:
+        row = s.exec(
+            select(Exchange, Endpoint, Asset)
+            .join(Endpoint, Exchange.endpoint_id == Endpoint.id)
+            .join(Asset, Endpoint.asset_id == Asset.id)
+            .where(Asset.project_id == hyp.project_id, Endpoint.id == hyp.endpoint_id)
+            .order_by(Exchange.id.desc())
+        ).first()
+        if row:
+            return row
+    return None
+
+
+@router.post("/hypotheses/{hid}/poe-verify")
+def verify_hypothesis_poe(hid: int, body: PoeVerifyIn, s: Session = Depends(get_session)):
+    hyp = s.get(Hypothesis, hid)
+    if not hyp:
+        raise HTTPException(404, "hypothesis not found")
+    row = _resolve_hypothesis_exchange(s, hyp, body.exchange_id)
+    if not row:
+        return {
+            "hypothesis_id": hid,
+            "poe_level": "none",
+            "all_matched": False,
+            "matched": [],
+            "missing": body.quotes,
+            "error": "no bound HTTP exchange found for hypothesis",
+        }
+    exch, _ep, _asset = row
+    res = verify_verbatim_quotes(body.quotes, exchange_request=exch.request_ref, exchange_response=exch.response_ref)
+    hyp.poe_level = res["poe_level"]
+    hyp.updated_at = datetime.now(timezone.utc)
+    s.add(hyp)
+    if res["poe_level"] in ("verified", "strong"):
+        s.add(Evidence(
+            hypothesis_id=hid,
+            artifact_ref=f"exchange:{exch.id} poe:{res['poe_level']} matched={len(res['matched'])}",
+            kind="response",
+            supports=True,
+        ))
+    audit_log(
+        s,
+        project_id=hyp.project_id,
+        actor="verifier",
+        action="hypothesis.poe_verify",
+        target=f"hyp:{hid}",
+        result="allowed",
+        detail=f"poe_level={res['poe_level']}",
+    )
+    s.commit()
+    return {"hypothesis_id": hid, "exchange_id": exch.id, **res}
+
+
+@router.post("/hypotheses/{hid}/fingerprint")
+def fingerprint_hypothesis(hid: int, s: Session = Depends(get_session)):
+    hyp = s.get(Hypothesis, hid)
+    if not hyp:
+        raise HTTPException(404, "hypothesis not found")
+    host = ""
+    path_tpl = ""
+    asset_id = None
+    if hyp.endpoint_id:
+        ep = s.get(Endpoint, hyp.endpoint_id)
+        if ep:
+            path_tpl = ep.path_template
+            asset = s.get(Asset, ep.asset_id)
+            if asset:
+                host = asset.host
+                asset_id = asset.id
+    vc_name = hyp.category
+    if not vc_name and hyp.vuln_class_id:
+        vc = s.get(VulnClass, hyp.vuln_class_id)
+        if vc:
+            vc_name = vc.name
+
+    fp = compute_finding_fingerprint(
+        vuln_class=vc_name or hyp.title,
+        title=hyp.title,
+        rationale=hyp.rationale,
+        host=host,
+        asset_id=asset_id,
+        path_template=path_tpl,
+    )
+    hyp.fingerprint = fp
+    hyp.updated_at = datetime.now(timezone.utc)
+    s.add(hyp)
+    s.commit()
+
+    dups = []
+    if fp:
+        others = s.exec(
+            select(Hypothesis).where(
+                Hypothesis.project_id == hyp.project_id,
+                Hypothesis.fingerprint == fp,
+                Hypothesis.id != hid,
+            )
+        ).all()
+        dups = [{"id": o.id, "title": o.title, "status": o.status} for o in others]
+
+    return {"hypothesis_id": hid, "fingerprint": fp, "duplicates": dups}
+
+
+@router.post("/hypotheses/{hid}/retest")
+async def retest_hypothesis(hid: int, body: RetestIn, s: Session = Depends(get_session)):
+    hyp = s.get(Hypothesis, hid)
+    if not hyp:
+        raise HTTPException(404, "hypothesis not found")
+    row = _resolve_hypothesis_exchange(s, hyp, body.exchange_id)
+    if not row:
+        raise HTTPException(400, "no bound HTTP exchange available to retest")
+    exch, ep, asset = row
+    fallback_url = f"{asset.scheme}://{asset.host}" + (f":{asset.port}" if asset.port else "") + (ep.raw_path_example or ep.path_template)
+    method, url, headers, req_body = _parse_stored_request(exch.request_ref, ep.method, fallback_url)
+
+    replay_res = await safe_replay_request(
+        project_id=hyp.project_id,
+        url=url,
+        method=method,
+        headers=headers or None,
+        body=req_body,
+    )
+    if not replay_res.get("allowed"):
+        raise HTTPException(403, replay_res.get("error", "retest blocked by scope/egress"))
+
+    outcome = evaluate_retest_outcome(
+        original_status=exch.status_code,
+        original_body=exch.response_ref or "",
+        retest_status=int(replay_res.get("status_code") or 0),
+        retest_body=replay_res.get("response_body") or "",
+        quotes=body.quotes,
+    )
+    hyp.retest_status = outcome["retest_status"]
+    if outcome["retest_status"] == "fixed" and body.auto_mark_fixed:
+        hyp.status = "fixed"
+    hyp.updated_at = datetime.now(timezone.utc)
+    s.add(hyp)
+    s.add(Evidence(
+        hypothesis_id=hid,
+        artifact_ref=f"retest:{outcome['retest_status']} exchange:{replay_res.get('exchange_id')} ({outcome['reason']})",
+        kind="diff",
+        supports=(outcome["retest_status"] == "still_reproducible"),
+    ))
+    audit_log(
+        s,
+        project_id=hyp.project_id,
+        actor="retester",
+        action="hypothesis.retest",
+        target=f"hyp:{hid}",
+        result="allowed",
+        detail=f"{outcome['retest_status']}: {outcome['reason']}",
+    )
+    s.commit()
+    return {
+        "hypothesis_id": hid,
+        "original_exchange_id": exch.id,
+        "retest_exchange_id": replay_res.get("exchange_id"),
+        "status_code": replay_res.get("status_code"),
+        **outcome,
+    }
+
+
+# ---------- 4. Coverage Ledger ----------
+class CoverageEntryIn(BaseModel):
+    surface: str
+    risk_area: str
+    outcome: str = "needs_follow_up"
+    evidence: str = ""
+    reason: str = ""
+
+
+@router.get("/projects/{pid}/coverage/ledger")
+def get_coverage_ledger(pid: int, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    return compute_coverage_ledger(s, pid)
+
+
+@router.post("/projects/{pid}/coverage/ledger")
+def post_coverage_ledger(pid: int, body: CoverageEntryIn, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    try:
+        res = record_coverage_entry(
+            s,
+            project_id=pid,
+            surface=body.surface,
+            risk_area=body.risk_area,
+            outcome=body.outcome,
+            evidence=body.evidence,
+            reason=body.reason,
+        )
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))
+    audit_log(
+        s,
+        project_id=pid,
+        actor="operator",
+        action="coverage.record",
+        target=f"{body.surface} [{body.risk_area}]",
+        result="allowed",
+        detail=body.outcome,
+    )
+    return res
+
+
+# ---------- 5. Interception Rules ----------
+class InterceptRuleIn(BaseModel):
+    name: str = ""
+    match_type: str = "argv_prefix"  # string | regex | argv_prefix
+    pattern: str
+    action: str = "ask"  # allow | deny | ask
+
+
+class InterceptEvalIn(BaseModel):
+    command: str
+
+
+@router.get("/projects/{pid}/intercept-rules")
+def list_intercept_rules(pid: int, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    rows = s.exec(
+        select(InterceptRule)
+        .where((InterceptRule.project_id == pid) | (InterceptRule.project_id == None))  # noqa: E711
+        .order_by(InterceptRule.id.desc())
+    ).all()
+    return {"items": [r.model_dump(mode="json") for r in rows]}
+
+
+@router.post("/projects/{pid}/intercept-rules")
+def create_intercept_rule(pid: int, body: InterceptRuleIn, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    if body.match_type not in ("string", "regex", "argv_prefix"):
+        raise HTTPException(400, "match_type must be string, regex, or argv_prefix")
+    if body.action not in ("allow", "deny", "ask"):
+        raise HTTPException(400, "action must be allow, deny, or ask")
+    if body.match_type == "argv_prefix":
+        try:
+            arr = json.loads(body.pattern)
+            if not isinstance(arr, list) or not (1 <= len(arr) <= 8):
+                raise ValueError
+        except Exception:
+            raise HTTPException(400, "argv_prefix pattern must be a JSON array of 1..8 tokens")
+    row = InterceptRule(
+        project_id=pid,
+        name=body.name or body.pattern,
+        match_type=body.match_type,
+        pattern=body.pattern,
+        action=body.action,
+    )
+    s.add(row)
+    s.commit()
+    s.refresh(row)
+    return row.model_dump(mode="json")
+
+
+@router.delete("/projects/{pid}/intercept-rules/{rid}")
+def delete_intercept_rule(pid: int, rid: int, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    row = s.get(InterceptRule, rid)
+    if not row or (row.project_id not in (pid, None)):
+        raise HTTPException(404, "intercept rule not found")
+    s.delete(row)
+    s.commit()
+    return {"deleted": rid}
+
+
+@router.post("/projects/{pid}/intercept-rules/evaluate")
+def evaluate_project_intercept(pid: int, body: InterceptEvalIn, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    rules = s.exec(
+        select(InterceptRule).where(
+            (InterceptRule.project_id == pid) | (InterceptRule.project_id == None)  # noqa: E711
+        )
+    ).all()
+    return evaluate_interception(rules, body.command)
+
+
+# ---------- 6. Immutable Traffic Snapshots ----------
+class SnapshotIn(BaseModel):
+    exchange_id: Optional[int] = None
+    role: str = "supporting"
+    note: str = ""
+
+
+@router.post("/hypotheses/{hid}/snapshot")
+def create_hypothesis_snapshot(hid: int, body: SnapshotIn, s: Session = Depends(get_session)):
+    from backend.app.evidence.poe import bind_snapshot_to_hypothesis, create_traffic_snapshot
+
+    hyp = s.get(Hypothesis, hid)
+    if not hyp:
+        raise HTTPException(404, "hypothesis not found")
+    row = _resolve_hypothesis_exchange(s, hyp, body.exchange_id)
+    if not row:
+        raise HTTPException(400, "no HTTP exchange found to snapshot")
+    exch, ep, asset = row
+    url = f"{asset.scheme}://{asset.host}" + (f":{asset.port}" if asset.port else "") + (ep.raw_path_example or ep.path_template)
+    snap = create_traffic_snapshot(s, hyp.project_id, exch, url=url, method=ep.method)
+    binding = bind_snapshot_to_hypothesis(s, hid, snap.id, role=body.role, note=body.note)
+    return {"snapshot": snap.model_dump(mode="json"), "binding": binding.model_dump(mode="json")}
+
+
+@router.get("/hypotheses/{hid}/snapshots")
+def list_hypothesis_snapshots(hid: int, s: Session = Depends(get_session)):
+    from backend.app.db.models import FindingTrafficBinding, TrafficSnapshot
+
+    hyp = s.get(Hypothesis, hid)
+    if not hyp:
+        raise HTTPException(404, "hypothesis not found")
+    rows = s.exec(
+        select(FindingTrafficBinding, TrafficSnapshot)
+        .join(TrafficSnapshot, FindingTrafficBinding.snapshot_id == TrafficSnapshot.id)
+        .where(FindingTrafficBinding.hypothesis_id == hid)
+        .order_by(FindingTrafficBinding.id.desc())
+    ).all()
+    return {
+        "items": [
+            {"binding": b.model_dump(mode="json"), "snapshot": sn.model_dump(mode="json")}
+            for b, sn in rows
+        ]
+    }
+
+
+# ---------- 7. Shared Browser Take-over / Hand-back ----------
+class BrowserTakeoverIn(BaseModel):
+    operator: str = "operator"
+    reason: str = "manual_auth"
+
+
+@router.get("/projects/{pid}/browser/status")
+def get_browser_status(pid: int, s: Session = Depends(get_session)):
+    from backend.app.integrations.playwright_capture import browser_takeover
+
+    _require_project(s, pid)
+    return browser_takeover.status(pid)
+
+
+@router.post("/projects/{pid}/browser/takeover")
+def browser_take_over(pid: int, body: BrowserTakeoverIn, s: Session = Depends(get_session)):
+    from backend.app.integrations.playwright_capture import browser_takeover
+
+    _require_project(s, pid)
+    res = browser_takeover.take_over(pid, operator=body.operator, reason=body.reason)
+    audit_log(s, project_id=pid, actor=body.operator, action="browser.takeover", target=body.reason, result="allowed")
+    return res
+
+
+@router.post("/projects/{pid}/browser/handback")
+def browser_hand_back(pid: int, s: Session = Depends(get_session)):
+    from backend.app.integrations.playwright_capture import browser_takeover
+
+    _require_project(s, pid)
+    res = browser_takeover.hand_back(pid)
+    audit_log(s, project_id=pid, actor="operator", action="browser.handback", target="browser", result="allowed")
+    return res
+
+
+# ---------- 8. Exploration Graph, Lineage & Durable Chain Todos ----------
+class ExplorationNodeIn(BaseModel):
+    kind: str = "intent"
+    title: str
+    state: str = "open"
+    priority: int = 0
+    run_id: str = ""
+    worker: str = ""
+    payload: dict[str, Any] = {}
+    asset_id: Optional[int] = None
+    endpoint_id: Optional[int] = None
+
+
+class ExplorationEdgeIn(BaseModel):
+    src_id: int
+    dst_id: int
+    rel: str = "spawns"
+
+
+class ChainTodoIn(BaseModel):
+    title: str
+    prerequisite: str = ""
+    step_order: int = 0
+    run_id: str = ""
+
+
+class ChainTodoPatchIn(BaseModel):
+    status: str
+    result_note: str = ""
+
+
+@router.get("/projects/{pid}/exploration/graph")
+def get_project_exploration_graph(pid: int, s: Session = Depends(get_session)):
+    from backend.app.agent.exploration import get_exploration_graph
+
+    _require_project(s, pid)
+    return get_exploration_graph(s, pid)
+
+
+@router.post("/projects/{pid}/exploration/nodes")
+def post_exploration_node(pid: int, body: ExplorationNodeIn, s: Session = Depends(get_session)):
+    from backend.app.agent.exploration import add_exploration_node
+
+    _require_project(s, pid)
+    node = add_exploration_node(
+        s,
+        project_id=pid,
+        kind=body.kind,
+        title=body.title,
+        state=body.state,
+        priority=body.priority,
+        run_id=body.run_id,
+        worker=body.worker,
+        payload=body.payload,
+        asset_id=body.asset_id,
+        endpoint_id=body.endpoint_id,
+    )
+    return node.model_dump(mode="json")
+
+
+@router.post("/projects/{pid}/exploration/edges")
+def post_exploration_edge(pid: int, body: ExplorationEdgeIn, s: Session = Depends(get_session)):
+    from backend.app.agent.exploration import add_exploration_edge
+
+    _require_project(s, pid)
+    edge = add_exploration_edge(s, project_id=pid, src_id=body.src_id, dst_id=body.dst_id, rel=body.rel)
+    if not edge:
+        raise HTTPException(400, "self-edge not allowed")
+    return edge.model_dump(mode="json")
+
+
+@router.get("/projects/{pid}/exploration/lineage/{node_id}")
+def get_project_finding_lineage(pid: int, node_id: int, s: Session = Depends(get_session)):
+    from backend.app.agent.exploration import get_finding_lineage
+
+    _require_project(s, pid)
+    return get_finding_lineage(s, pid, node_id)
+
+
+@router.get("/projects/{pid}/chain-todos")
+def list_project_chain_todos(pid: int, s: Session = Depends(get_session)):
+    from backend.app.db.models import ChainTodo
+
+    _require_project(s, pid)
+    rows = s.exec(
+        select(ChainTodo).where(ChainTodo.project_id == pid).order_by(ChainTodo.step_order.asc(), ChainTodo.id.asc())
+    ).all()
+    return {"items": [r.model_dump(mode="json") for r in rows]}
+
+
+@router.post("/projects/{pid}/chain-todos")
+def create_project_chain_todo(pid: int, body: ChainTodoIn, s: Session = Depends(get_session)):
+    from backend.app.db.models import ChainTodo
+
+    _require_project(s, pid)
+    row = ChainTodo(
+        project_id=pid,
+        run_id=body.run_id,
+        step_order=body.step_order,
+        title=body.title,
+        prerequisite=body.prerequisite,
+    )
+    s.add(row)
+    s.commit()
+    s.refresh(row)
+    return row.model_dump(mode="json")
+
+
+@router.patch("/projects/{pid}/chain-todos/{tid}")
+def update_project_chain_todo(pid: int, tid: int, body: ChainTodoPatchIn, s: Session = Depends(get_session)):
+    from backend.app.db.models import ChainTodo
+
+    _require_project(s, pid)
+    row = s.get(ChainTodo, tid)
+    if not row or row.project_id != pid:
+        raise HTTPException(404, "chain todo not found")
+    row.status = body.status
+    if body.result_note:
+        row.result_note = body.result_note
+    row.updated_at = datetime.now(timezone.utc)
+    s.add(row)
+    s.commit()
+    s.refresh(row)
+    return row.model_dump(mode="json")
+
+
+# ---------- 9. LLM Call Records & Side-Question ----------
+class SideQuestionIn(BaseModel):
+    question: str
+
+
+@router.get("/projects/{pid}/llm-records")
+def get_project_llm_records(pid: int, limit: int = 100, s: Session = Depends(get_session)):
+    from backend.app.agent.llm_pool import get_llm_records_summary
+
+    _require_project(s, pid)
+    return get_llm_records_summary(s, project_id=pid, limit=limit)
+
+
+@router.post("/projects/{pid}/side-question")
+def ask_side_question(pid: int, body: SideQuestionIn, s: Session = Depends(get_session)):
+    """Non-blocking operator Q&A over current project surface, findings, and coverage."""
+    _require_project(s, pid)
+    hyps = s.exec(select(Hypothesis).where(Hypothesis.project_id == pid)).all()
+    ledger = compute_coverage_ledger(s, pid)
+    return {
+        "project_id": pid,
+        "question": body.question,
+        "context_summary": {
+            "hypotheses_total": len(hyps),
+            "confirmed_total": sum(1 for h in hyps if h.status == "confirmed"),
+            "coverage_completeness_pct": ledger["completeness_pct"],
+            "coverage_gaps": ledger["gap_count"],
+        },
+        "answer": (
+            f"Project #{pid} currently has {len(hyps)} hypotheses "
+            f"({sum(1 for h in hyps if h.status == 'confirmed')} confirmed), "
+            f"{ledger['completeness_pct']}% endpoint coverage, and {ledger['gap_count']} coverage gaps."
+        ),
+    }
+
+
+# ---------- 10. Live Traffic Ingest (Extension/Proxy) & Rewrite Rules ----------
+class TrafficIngestIn(BaseModel):
+    entries: list[dict[str, Any]]
+    source: str = "extension"
+
+
+class RewriteRuleIn(BaseModel):
+    name: str = ""
+    host_pattern: str = "*"
+    path_pattern: str = "*"
+    method: str = "*"
+    target: str = "request_header"
+    key: str
+    value: str = ""
+
+
+@router.post("/projects/{pid}/traffic/ingest")
+def ingest_live_traffic(pid: int, body: TrafficIngestIn, s: Session = Depends(get_session)):
+    from backend.app.integrations.mitm_proxy import ingest_traffic_batch
+
+    _require_project(s, pid)
+    return ingest_traffic_batch(s, pid, body.entries, default_source=body.source)
+
+
+@router.get("/projects/{pid}/rewrite-rules")
+def list_rewrite_rules(pid: int, s: Session = Depends(get_session)):
+    from backend.app.db.models import TrafficRewriteRule
+
+    _require_project(s, pid)
+    rows = s.exec(
+        select(TrafficRewriteRule).where(TrafficRewriteRule.project_id == pid).order_by(TrafficRewriteRule.id.desc())
+    ).all()
+    return {"items": [r.model_dump(mode="json") for r in rows]}
+
+
+@router.post("/projects/{pid}/rewrite-rules")
+def create_rewrite_rule(pid: int, body: RewriteRuleIn, s: Session = Depends(get_session)):
+    from backend.app.db.models import TrafficRewriteRule
+
+    _require_project(s, pid)
+    row = TrafficRewriteRule(
+        project_id=pid,
+        name=body.name or f"{body.target}:{body.key}",
+        host_pattern=body.host_pattern,
+        path_pattern=body.path_pattern,
+        method=body.method,
+        target=body.target,
+        key=body.key,
+        value=body.value,
+    )
+    s.add(row)
+    s.commit()
+    s.refresh(row)
+    return row.model_dump(mode="json")
+
+
+@router.delete("/projects/{pid}/rewrite-rules/{rid}")
+def delete_rewrite_rule(pid: int, rid: int, s: Session = Depends(get_session)):
+    from backend.app.db.models import TrafficRewriteRule
+
+    _require_project(s, pid)
+    row = s.get(TrafficRewriteRule, rid)
+    if not row or row.project_id != pid:
+        raise HTTPException(404, "rewrite rule not found")
+    s.delete(row)
+    s.commit()
+    return {"deleted": rid}
+
+
+# ---------- 11. Project Archive Export & Restore ----------
+class ArchiveRestoreIn(BaseModel):
+    archive: dict[str, Any]
+    new_name: str = ""
+
+
+@router.get("/projects/{pid}/archive")
+def export_archive_endpoint(pid: int, s: Session = Depends(get_session)):
+    from backend.app.reporting.archive import export_project_archive
+
+    try:
+        return export_project_archive(s, pid)
+    except ValueError as ex:
+        raise HTTPException(404, str(ex))
+
+
+@router.post("/projects/restore")
+def restore_archive_endpoint(body: ArchiveRestoreIn, s: Session = Depends(get_session)):
+    from backend.app.reporting.archive import restore_project_archive
+
+    try:
+        return restore_project_archive(s, body.archive, new_name=body.new_name)
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))

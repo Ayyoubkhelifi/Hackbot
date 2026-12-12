@@ -58,3 +58,49 @@ def capture(url: str, *, out_dir: str | Path = "artifacts", timeout_ms: int = 15
                     "status_code": status or 0, "error": ""}
         finally:
             browser.close()
+
+
+class BrowserTakeoverManager:
+    """Manages operator Take-over / Hand-back locks for shared browser sessions.
+
+    When an operator takes over (e.g. to solve 2FA, OTP, or CAPTCHA), automated
+    browser actions are refused until hand-back or lock expiry (default 15m).
+    """
+
+    def __init__(self, lock_timeout_s: int = 900) -> None:
+        self.lock_timeout_s = lock_timeout_s
+        self._locks: dict[int, dict] = {}
+
+    def profile_dir(self, project_id: int) -> Path:
+        p = Path("artifacts") / "browser_profiles" / f"project_{project_id}"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def take_over(self, project_id: int, operator: str = "operator", reason: str = "manual_auth") -> dict:
+        now = time.time()
+        entry = {
+            "project_id": project_id,
+            "held_by_operator": True,
+            "operator": operator,
+            "reason": reason,
+            "acquired_at": now,
+            "expires_at": now + self.lock_timeout_s,
+        }
+        self._locks[project_id] = entry
+        return dict(entry)
+
+    def hand_back(self, project_id: int) -> dict:
+        self._locks.pop(project_id, None)
+        return {"project_id": project_id, "held_by_operator": False}
+
+    def status(self, project_id: int) -> dict:
+        entry = self._locks.get(project_id)
+        if not entry:
+            return {"project_id": project_id, "held_by_operator": False}
+        if time.time() >= entry["expires_at"]:
+            self._locks.pop(project_id, None)
+            return {"project_id": project_id, "held_by_operator": False, "expired": True}
+        return dict(entry)
+
+
+browser_takeover = BrowserTakeoverManager()

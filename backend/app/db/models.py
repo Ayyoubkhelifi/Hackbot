@@ -402,3 +402,116 @@ class InterceptRule(SQLModel, table=True):
     action: str = "ask"  # allow | deny | ask
     enabled: bool = True
     created_at: datetime = Field(default_factory=_now)
+
+
+class TrafficSnapshot(SQLModel, table=True):
+    """Immutable SHA-256-hashed HTTP exchange snapshot bound to verified findings."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    source_exchange_id: Optional[int] = Field(default=None, foreign_key="exchange.id")
+    url: str
+    method: str = "GET"
+    status_code: int = 0
+    req_head: str = ""
+    resp_head: str = ""
+    req_hash: str = ""
+    resp_hash: str = ""
+    req_len: int = 0
+    resp_len: int = 0
+    created_at: datetime = Field(default_factory=_now)
+
+
+class FindingTrafficBinding(SQLModel, table=True):
+    """Links a Hypothesis/Finding to an immutable TrafficSnapshot."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    hypothesis_id: int = Field(foreign_key="hypothesis.id")
+    snapshot_id: int = Field(foreign_key="trafficsnapshot.id")
+    role: str = "supporting"  # supporting | baseline | retest
+    note: str = ""
+    created_at: datetime = Field(default_factory=_now)
+
+
+class ExplorationNode(SQLModel, table=True):
+    """Per-project/run exploration graph node (goal | intent | fact | finding | hint | digest)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    run_id: str = ""
+    kind: str = "intent"  # goal | intent | fact | finding | hint | digest
+    state: str = "open"  # open | running | done | blocked | confirmed | dismissed | active
+    title: str = ""
+    payload_json: str = "{}"
+    priority: int = 0
+    worker: str = ""
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class ExplorationEdge(SQLModel, table=True):
+    """Directed lineage edge between ExplorationNodes."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    src_id: int = Field(foreign_key="explorationnode.id")
+    dst_id: int = Field(foreign_key="explorationnode.id")
+    rel: str = "spawns"  # spawns | derived_from | yields | proves | covers
+    created_at: datetime = Field(default_factory=_now)
+
+
+class ExplorationAnchor(SQLModel, table=True):
+    """Anchors an ExplorationNode to an Asset or Endpoint in the surface graph."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    node_id: int = Field(foreign_key="explorationnode.id")
+    asset_id: Optional[int] = Field(default=None, foreign_key="asset.id")
+    endpoint_id: Optional[int] = Field(default=None, foreign_key="endpoint.id")
+
+
+class ChainTodo(SQLModel, table=True):
+    """Durable multi-step attack-chain todolist persisted across wake-ups/resumes."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    run_id: str = ""
+    step_order: int = 0
+    title: str
+    prerequisite: str = ""
+    status: str = "pending"  # pending | in_progress | done | blocked
+    result_note: str = ""
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class LLMCallRecord(SQLModel, table=True):
+    """Per-call LLM accounting & failover audit log."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: Optional[int] = Field(default=None, foreign_key="project.id")
+    provider: str = ""
+    model: str = ""
+    role: str = "orchestrator"  # orchestrator | planner | worker | side_question
+    status: str = "ok"  # ok | error | failover
+    latency_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cost_usd: float = 0.0
+    error_detail: str = ""
+    created_at: datetime = Field(default_factory=_now)
+
+
+class TrafficRewriteRule(SQLModel, table=True):
+    """Tamper/rewrite rule applied in replayer and recording proxy."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    name: str = ""
+    host_pattern: str = "*"
+    path_pattern: str = "*"
+    method: str = "*"
+    target: str = "request_header"  # request_header | request_body | query_param
+    key: str = ""
+    value: str = ""
+    enabled: bool = True
+    created_at: datetime = Field(default_factory=_now)

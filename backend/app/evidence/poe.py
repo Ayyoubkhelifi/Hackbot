@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import zlib
 from typing import Any
 
@@ -134,3 +135,65 @@ def evaluate_retest_outcome(
         return {"retest_status": "fixed", "reason": f"access/resource now returns HTTP {retest_status} (was {original_status})"}
 
     return {"retest_status": "cannot_confirm", "reason": f"status changed {original_status} -> {retest_status}"}
+
+
+def create_traffic_snapshot(
+    session: Any,
+    project_id: int,
+    exchange: Any,
+    url: str,
+    method: str,
+) -> Any:
+    """Create an immutable SHA-256-hashed TrafficSnapshot from an Exchange."""
+    from backend.app.db.models import TrafficSnapshot
+
+    req_text = getattr(exchange, "request_ref", "") or ""
+    resp_text = getattr(exchange, "response_ref", "") or ""
+    req_bytes = req_text.encode("utf-8")
+    resp_bytes = resp_text.encode("utf-8")
+    snap = TrafficSnapshot(
+        project_id=project_id,
+        source_exchange_id=getattr(exchange, "id", None),
+        url=url,
+        method=(method or "GET").upper(),
+        status_code=int(getattr(exchange, "status_code", 0) or 0),
+        req_head=req_text[:2000],
+        resp_head=resp_text[:2000],
+        req_hash=hashlib.sha256(req_bytes).hexdigest(),
+        resp_hash=hashlib.sha256(resp_bytes).hexdigest(),
+        req_len=len(req_bytes),
+        resp_len=len(resp_bytes),
+    )
+    session.add(snap)
+    session.commit()
+    session.refresh(snap)
+    return snap
+
+
+def bind_snapshot_to_hypothesis(
+    session: Any,
+    hypothesis_id: int,
+    snapshot_id: int,
+    role: str = "supporting",
+    note: str = "",
+) -> Any:
+    """Bind an immutable TrafficSnapshot to a Hypothesis/Finding."""
+    from backend.app.db.models import FindingTrafficBinding
+
+    binding = FindingTrafficBinding(
+        hypothesis_id=hypothesis_id,
+        snapshot_id=snapshot_id,
+        role=role,
+        note=note,
+    )
+    session.add(binding)
+    session.commit()
+    session.refresh(binding)
+    return binding
+
+
+def verify_snapshot_integrity(snapshot: Any, exchange: Any) -> bool:
+    """Verify an Exchange still matches its immutable TrafficSnapshot SHA-256 hashes."""
+    req_hash = hashlib.sha256((getattr(exchange, "request_ref", "") or "").encode("utf-8")).hexdigest()
+    resp_hash = hashlib.sha256((getattr(exchange, "response_ref", "") or "").encode("utf-8")).hexdigest()
+    return req_hash == snapshot.req_hash and resp_hash == snapshot.resp_hash

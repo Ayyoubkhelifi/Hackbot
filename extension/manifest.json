@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "HackBot Traffic Capture",
+  "version": "0.1.0",
+  "description": "Capture authenticated browser HTTP requests/responses directly into HackBot.",
+  "permissions": ["storage", "tabs", "webRequest"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "HackBot Traffic Capture"
+  }
+}

@@ -30,15 +30,30 @@ async def safe_replay_request(
     """Execute a single HTTP request with strict scope checks, rate limiting, and audit logging."""
     from backend.app.integrations.rate_limiter import rate_limiter
 
-    from backend.app.db.models import ProjectSettings
+    from backend.app.db.models import ProjectSettings, TrafficRewriteRule
+    from backend.app.integrations.rewrite import apply_rewrite_rules
+
     norm_url = normalize_url(url)
     target_host = urlparse(norm_url).hostname or ""
 
     noise_profile = "balanced"
+    rewrite_rules = []
     with get_db_session() as s:
         ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == project_id)).first()
         if ps and getattr(ps, "noise_profile", ""):
             noise_profile = ps.noise_profile
+        rewrite_rules = s.exec(
+            select(TrafficRewriteRule).where(
+                TrafficRewriteRule.project_id == project_id,
+                TrafficRewriteRule.enabled == True,  # noqa: E712
+            )
+        ).all()
+
+    if rewrite_rules:
+        norm_url, headers, body, _applied_rw = apply_rewrite_rules(
+            rewrite_rules, norm_url, method, headers=headers, body=body
+        )
+        target_host = urlparse(norm_url).hostname or target_host
 
     # 0. Rate limit — wait for available slot under noise profile
     wait_time = await rate_limiter.acquire(project_id, host=target_host, profile_name=noise_profile)

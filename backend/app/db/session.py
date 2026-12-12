@@ -13,8 +13,29 @@ def init_db() -> None:
 
     SQLModel.metadata.create_all(engine)
     _migrate_playbook_columns()
+    _ensure_performance_indexes()
     with Session(engine) as s:
         seed_vuln_classes(s)
+
+
+def _ensure_performance_indexes() -> None:
+    """Create composite indexes and optional SQLite FTS5 traffic index."""
+    try:
+        from sqlalchemy import text
+
+        with engine.begin() as conn:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_exchange_ep_created ON exchange(endpoint_id, created_at)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_hyp_proj_status ON hypothesis(project_id, status)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_hyp_fingerprint ON hypothesis(project_id, fingerprint)"))
+            if settings.database_url.startswith("sqlite"):
+                try:
+                    conn.execute(text(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS exchange_fts USING fts5(exchange_id UNINDEXED, request_ref, response_ref)"
+                    ))
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 
 def _migrate_playbook_columns() -> None:

@@ -1,16 +1,20 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Upload,
   Repeat,
   Play,
   GitCompare,
   Network,
+  Activity,
+  ShieldCheck,
+  Download,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ExplorationGraph } from "../components/ExplorationGraph";
 import { PageHeader } from "../components/PageHeader";
 import { ReconSurface } from "../components/ReconSurface";
 
-type Section = "findings" | "import" | "tools";
+type Section = "findings" | "import" | "traffic" | "coverage" | "exploration" | "tools";
 
 export function SurfaceAndTools({
   pid,
@@ -26,10 +30,51 @@ export function SurfaceAndTools({
   const [section, setSection] = useState<Section>("findings");
   const [error, setError] = useState("");
 
-  const [toolFormat, setToolFormat] = useState<"burp" | "zap" | "nuclei">("burp");
+  const [toolFormat, setToolFormat] = useState<"burp" | "zap" | "nuclei" | "har">("burp");
   const [trafficPayload, setTrafficPayload] = useState("");
   const [importStatus, setImportStatus] = useState<string>("");
   const [importLoading, setImportLoading] = useState(false);
+
+  const [trafficQuery, setTrafficQuery] = useState("");
+  const [trafficItems, setTrafficItems] = useState<any[]>([]);
+  const [trafficTotal, setTrafficTotal] = useState(0);
+  const [trafficBusy, setTrafficBusy] = useState(false);
+  const [trafficDetail, setTrafficDetail] = useState<any>(null);
+
+  const [coverageLedger, setCoverageLedger] = useState<any>(null);
+  const [explorationData, setExplorationData] = useState<{ nodes: any[]; edges: any[] }>({ nodes: [], edges: [] });
+  const [browserLock, setBrowserLock] = useState<any>({ held_by_operator: false });
+  const [noiseProfile, setNoiseProfile] = useState<string>("balanced");
+  const [noiseMeta, setNoiseMeta] = useState<any>(null);
+
+  useEffect(() => {
+    api.getNoiseProfile(pid).then((res) => {
+      setNoiseProfile(res.active || "balanced");
+      setNoiseMeta(res);
+    }).catch(() => {});
+    api.browserStatus(pid).then(setBrowserLock).catch(() => {});
+  }, [pid]);
+
+  const loadTraffic = async () => {
+    setTrafficBusy(true);
+    try {
+      const res = await api.listTraffic(pid, { q: trafficQuery, limit: 100 });
+      setTrafficItems(res.items || []);
+      setTrafficTotal(res.total || 0);
+    } catch (e: any) {
+      setError(e?.message || String(e));
+    } finally {
+      setTrafficBusy(false);
+    }
+  };
+
+  const loadCoverage = async () => {
+    try {
+      setCoverageLedger(await api.getCoverageLedger(pid));
+    } catch (e: any) {
+      setError(e?.message || String(e));
+    }
+  };
 
   const [toolTab, setToolTab] = useState<"replayer" | "diff">("replayer");
   const [replayUrl, setReplayUrl] = useState("http://localhost:3000/rest/basket/1");
@@ -65,6 +110,8 @@ export function SurfaceAndTools({
         }
       } else if (toolFormat === "zap") {
         res = await api.zapImport(pid, parsed);
+      } else if (toolFormat === "har") {
+        res = await api.importHar(pid, parsed);
       } else {
         res = await api.nucleiImport(pid, parsed);
       }
@@ -146,6 +193,30 @@ export function SurfaceAndTools({
         </button>
         <button
           type="button"
+          className={`page-tab${section === "traffic" ? " active" : ""}`}
+          onClick={() => { setSection("traffic"); loadTraffic(); }}
+        >
+          <Activity size={13} /> Traffic store
+        </button>
+        <button
+          type="button"
+          className={`page-tab${section === "coverage" ? " active" : ""}`}
+          onClick={() => { setSection("coverage"); loadCoverage(); }}
+        >
+          <ShieldCheck size={13} /> Coverage ledger
+        </button>
+        <button
+          type="button"
+          className={`page-tab${section === "exploration" ? " active" : ""}`}
+          onClick={async () => {
+            setSection("exploration");
+            try { setExplorationData(await api.getExplorationGraph(pid)); } catch {}
+          }}
+        >
+          <Network size={13} /> Exploration graph
+        </button>
+        <button
+          type="button"
           className={`page-tab${section === "tools" ? " active" : ""}`}
           onClick={() => setSection("tools")}
         >
@@ -157,6 +228,137 @@ export function SurfaceAndTools({
         <ReconSurface pid={pid} initialRunId={initialRunId} onNavigateToOps={onNavigateToOps} />
       )}
 
+      {section === "traffic" && (
+        <div className="tac-panel stack">
+          <div className="section-head">
+            <div>
+              <h2 className="section-title">Captured HTTP Traffic ({trafficTotal})</h2>
+              <p className="section-subtitle">Search captured exchanges, inspect redacted payloads, export HAR 1.2, or replay directly.</p>
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="small"
+                onClick={async () => {
+                  const har = await api.exportHar(pid);
+                  const blob = new Blob([JSON.stringify(har, null, 2)], { type: "application/json" });
+                  const a = document.createElement("a");
+                  a.href = URL.createObjectURL(blob);
+                  a.download = `hackbot-project-${pid}.har`;
+                  a.click();
+                }}
+              >
+                <Download size={13} /> Export HAR
+              </button>
+            </div>
+          </div>
+
+          <div className="row" style={{ gap: 8 }}>
+            <input
+              className="mono small"
+              style={{ flex: 1 }}
+              value={trafficQuery}
+              onChange={(e) => setTrafficQuery(e.target.value)}
+              placeholder="Search URL, request, or response…"
+            />
+            <button type="button" onClick={loadTraffic} disabled={trafficBusy}>
+              {trafficBusy ? "Searching…" : "Search"}
+            </button>
+          </div>
+
+          {trafficItems.length === 0 ? (
+            <div className="empty">No captured HTTP exchanges match. Import a HAR/Burp log or run the replayer.</div>
+          ) : (
+            <div style={{ border: "1px solid var(--border)", borderRadius: "var(--radius-md)", overflow: "hidden" }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Method</th>
+                    <th>URL</th>
+                    <th>Status</th>
+                    <th>Source</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {trafficItems.map((it) => (
+                    <tr key={it.id}>
+                      <td className="mono small">{it.method}</td>
+                      <td className="mono xs" style={{ maxWidth: 380, overflow: "hidden", textOverflow: "ellipsis" }}>{it.url}</td>
+                      <td className="mono small">{it.status_code}</td>
+                      <td className="mono xs dim">{it.source}</td>
+                      <td className="row" style={{ gap: 6 }}>
+                        <button type="button" className="small" onClick={async () => setTrafficDetail(await api.getTrafficDetail(pid, it.id))}>
+                          Inspect
+                        </button>
+                        <button
+                          type="button"
+                          className="small cyan"
+                          onClick={async () => {
+                            const res = await api.replayExchange(pid, it.id);
+                            setTrafficDetail({ ...it, replay_result: res });
+                          }}
+                        >
+                          <Play size={11} /> Replay
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {trafficDetail && (
+            <pre className="dump" style={{ maxHeight: 320, margin: 0 }}>
+              {JSON.stringify(trafficDetail, null, 2)}
+            </pre>
+          )}
+        </div>
+      )}
+
+      {section === "coverage" && (
+        <div className="tac-panel stack">
+          <div className="section-head">
+            <div>
+              <h2 className="section-title">Coverage Ledger</h2>
+              <p className="section-subtitle">
+                Tracks tested vs untested surfaces per risk class so untested endpoints never read as clean.
+              </p>
+            </div>
+            {coverageLedger && (
+              <span className="badge cyan">
+                Completeness: {coverageLedger.completeness_pct}% · Gaps: {coverageLedger.gap_count}
+              </span>
+            )}
+          </div>
+
+          {coverageLedger ? (
+            <div className="stack">
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                {Object.entries(coverageLedger.counts || {}).map(([k, v]: any) => (
+                  <span key={k} className="badge">{k}: {v}</span>
+                ))}
+              </div>
+              {coverageLedger.gaps?.length > 0 && (
+                <div>
+                  <span className="tac-label" style={{ display: "block", marginBottom: 6 }}>Top Coverage Gaps</span>
+                  <div className="stack" style={{ gap: 6 }}>
+                    {coverageLedger.gaps.slice(0, 15).map((g: any, idx: number) => (
+                      <div key={idx} className="mono xs" style={{ padding: "6px 10px", border: "1px solid var(--border)", borderRadius: 6 }}>
+                        <strong>[{g.kind}]</strong> {g.surface} ({g.risk_area}) — {g.detail}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="empty">Loading coverage ledger…</div>
+          )}
+        </div>
+      )}
+
       {section === "import" && (
         <div className="tac-panel stack">
           <div className="section-head">
@@ -165,7 +367,7 @@ export function SurfaceAndTools({
               <p className="section-subtitle">Out-of-scope URLs are filtered by the scope guard before import.</p>
             </div>
             <div className="row" style={{ gap: 6 }}>
-              {(["burp", "zap", "nuclei"] as const).map((fmt) => (
+              {(["burp", "zap", "nuclei", "har"] as const).map((fmt) => (
                 <button
                   key={fmt}
                   type="button"
@@ -195,8 +397,82 @@ export function SurfaceAndTools({
         </div>
       )}
 
+      {section === "exploration" && (
+        <div className="tac-panel stack">
+          <div className="section-head">
+            <div>
+              <h2 className="section-title">Exploration Graph & Browser Take-Over</h2>
+              <p className="section-subtitle">
+                Dual-graph reasoning lineage (goal → intent → fact → finding) and shared browser operator lock.
+              </p>
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              {browserLock?.held_by_operator ? (
+                <button
+                  type="button"
+                  className="small emerald"
+                  onClick={async () => setBrowserLock(await api.browserHandback(pid))}
+                >
+                  Hand Back Browser
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="small cyan"
+                  onClick={async () => setBrowserLock(await api.browserTakeover(pid, "manual_auth"))}
+                >
+                  Take Over Browser (2FA/Login)
+                </button>
+              )}
+              <button
+                type="button"
+                className="small"
+                onClick={async () => {
+                  const arch = await api.exportArchive(pid);
+                  const blob = new Blob([JSON.stringify(arch, null, 2)], { type: "application/json" });
+                  const a = document.createElement("a");
+                  a.href = URL.createObjectURL(blob);
+                  a.download = `hackbot-archive-${pid}.json`;
+                  a.click();
+                }}
+              >
+                <Download size={13} /> Export Archive
+              </button>
+            </div>
+          </div>
+          <ExplorationGraph nodes={explorationData.nodes} edges={explorationData.edges} />
+        </div>
+      )}
+
       {section === "tools" && (
         <div className="stack">
+          <div className="tac-panel row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+            <div>
+              <span className="tac-label">Target Noise Governor</span>
+              <div className="small dim">Controls per-host RPS, jitter, 429/503 backoff, and scanner rate flags.</div>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              {(["off", "quiet", "balanced", "aggressive"] as const).map((prof) => (
+                <button
+                  key={prof}
+                  type="button"
+                  className={`chip${noiseProfile === prof ? " active" : ""}`}
+                  onClick={async () => {
+                    const res = await api.setNoiseProfile(pid, prof);
+                    setNoiseProfile(res.active || prof);
+                    setNoiseMeta(res);
+                  }}
+                >
+                  {prof.toUpperCase()}
+                </button>
+              ))}
+            </div>
+            {noiseMeta?.scanner_flags?.nuclei && (
+              <div className="mono xs dim" style={{ width: "100%" }}>
+                nuclei: {noiseMeta.scanner_flags.nuclei.join(" ")} · httpx: {noiseMeta.scanner_flags.httpx?.join(" ")}
+              </div>
+            )}
+          </div>
           <div className="page-tabs">
             <button
               type="button"
