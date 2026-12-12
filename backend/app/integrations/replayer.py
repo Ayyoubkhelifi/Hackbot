@@ -30,10 +30,18 @@ async def safe_replay_request(
     """Execute a single HTTP request with strict scope checks, rate limiting, and audit logging."""
     from backend.app.integrations.rate_limiter import rate_limiter
 
+    from backend.app.db.models import ProjectSettings
     norm_url = normalize_url(url)
+    target_host = urlparse(norm_url).hostname or ""
 
-    # 0. Rate limit — wait for available slot
-    wait_time = await rate_limiter.acquire(project_id)
+    noise_profile = "balanced"
+    with get_db_session() as s:
+        ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == project_id)).first()
+        if ps and getattr(ps, "noise_profile", ""):
+            noise_profile = ps.noise_profile
+
+    # 0. Rate limit — wait for available slot under noise profile
+    wait_time = await rate_limiter.acquire(project_id, host=target_host, profile_name=noise_profile)
     method_upper = method.upper()
 
     # 1. Authoritative Backend Scope Choke Point
@@ -114,6 +122,7 @@ async def safe_replay_request(
                 content=body if body else None,
             )
             latency_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
+            rate_limiter.record_status(target_host, resp.status_code, profile_name=noise_profile)
 
             # Check redirect destination if 3xx
             if resp.is_redirect and "location" in resp.headers:
@@ -162,12 +171,14 @@ async def safe_replay_request(
                 )
                 s.add(exch)
                 s.commit()
+                s.refresh(exch)
 
                 audit_log(s, project_id=project_id, actor="replayer", action="replay.execute",
                           target=f"{method_upper} {norm_url} -> {resp.status_code}", result="allowed")
 
             return {
                 "allowed": True,
+                "exchange_id": exch.id,
                 "status_code": resp.status_code,
                 "latency_ms": latency_ms,
                 "rate_limited_ms": int(wait_time * 1000),

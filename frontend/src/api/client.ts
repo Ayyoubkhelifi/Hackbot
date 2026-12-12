@@ -72,7 +72,7 @@ export const api = {
     enabled_tools?: string[];
     notes?: string;
   }) => req<any>("/projects/setup", { method: "POST", body: JSON.stringify(data) }),
-  launchAgent: (pid: number, options?: { focus_vuln_ids?: number[]; enabled_tools?: string[]; max_steps?: number }) =>
+  launchAgent: (pid: number, options?: { focus_vuln_ids?: number[]; enabled_tools?: string[]; max_steps?: number; mode?: "supervised" | "autonomous" }) =>
     req<any>(`/projects/${pid}/agent/launch`, { method: "POST", body: JSON.stringify(options || {}) }),
   agentStatus: (pid: number) => req<any>(`/projects/${pid}/agent/status`),
   controlAgent: (pid: number, action: "pause" | "resume" | "stop") =>
@@ -100,13 +100,19 @@ export const api = {
     req<any>(`/projects/${pid}/recon/uninstall`, { method: "POST", body: JSON.stringify({ tools }) }),
   reconSetToolState: (pid: number, tools: string[], active: boolean) =>
     req<any>(`/projects/${pid}/recon/tools/state`, { method: "POST", body: JSON.stringify({ tools, active }) }),
-  reconRun: (pid: number, body: { domain: string; stages?: string[]; threads?: number; wordlist?: string; authorization_confirmed: boolean }) =>
+  reconRun: (pid: number, body: { domain: string; stages?: string[]; tools?: string[]; threads?: number; wordlist?: string; authorization_confirmed: boolean }) =>
     req<any>(`/projects/${pid}/recon/run`, { method: "POST", body: JSON.stringify(body) }),
   reconRuns: (pid: number) => req<any[]>(`/projects/${pid}/recon/runs`),
   reconRunStatus: (pid: number, runId: string) =>
     req<any>(`/projects/${pid}/recon/runs/${encodeURIComponent(runId)}`),
   reconStopRun: (pid: number, runId: string) =>
     req<any>(`/projects/${pid}/recon/runs/${encodeURIComponent(runId)}/stop`, { method: "POST" }),
+  reconSurface: (pid: number, runId = "") =>
+    req<any>(`/projects/${pid}/recon/surface${runId ? `?run_id=${encodeURIComponent(runId)}` : ""}`),
+  reconRunSurface: (pid: number, runId: string) =>
+    req<any>(`/projects/${pid}/recon/runs/${encodeURIComponent(runId)}/surface`),
+  reconRunStreamUrl: (pid: number, runId: string) =>
+    `${API}/projects/${pid}/recon/runs/${encodeURIComponent(runId)}/stream`,
 
   // Slice 4: Integration connections
   connections: (pid: number) => req<any[]>(`/projects/${pid}/connections`),
@@ -134,6 +140,10 @@ export const api = {
     req<any>(`/hypotheses/${hid}/human-verify`, {
       method: "POST", body: JSON.stringify({ verified, reviewer_notes }),
     }),
+  autoVerifyHypothesis: (hid: number, auto_confirm = true) =>
+    req<any>(`/hypotheses/${hid}/auto-verify`, {
+      method: "POST", body: JSON.stringify({ auto_confirm }),
+    }),
 
   // Slice 6: MCP bridge
   mcpConfig: (client: string) => req<any>(`/mcp/config/${encodeURIComponent(client)}`),
@@ -155,17 +165,17 @@ export const api = {
     req<{ models: string[]; count: number; source: string }>(
       `/settings/llm/openrouter/models?q=${encodeURIComponent(q)}${refresh ? "&refresh=true" : ""}&limit=500`
     ),
-  updateLlmSettings: (body: { provider: string; api_key: string; model?: string; persist?: boolean }) =>
+  updateLlmSettings: (body: { provider: string; api_key?: string; model?: string; base_url?: string; persist?: boolean }) =>
     req<any>("/settings/llm", { method: "POST", body: JSON.stringify(body) }),
-  testLlmConnection: (body: { provider: string; api_key: string; model?: string }) =>
+  testLlmConnection: (body: { provider: string; api_key?: string; model?: string; base_url?: string }) =>
     req<{ valid: boolean; message?: string; error?: string }>("/settings/llm/test", { method: "POST", body: JSON.stringify(body) }),
-  deleteLlmSettings: () => req<any>("/settings/llm", { method: "DELETE" }),
+  deleteLlmSettings: (persist = true) => req<any>(`/settings/llm?persist=${persist ? "true" : "false"}`, { method: "DELETE" }),
 
   // Per-project settings (LLM override inherits global when use_global_llm=true)
   projectSettings: (pid: number) => req<any>(`/projects/${pid}/settings`),
   updateProjectLlm: (pid: number, body: { provider?: string; api_key?: string; model?: string; use_global_llm: boolean }) =>
     req<any>(`/projects/${pid}/settings/llm`, { method: "PUT", body: JSON.stringify(body) }),
-  testProjectLlm: (pid: number, body: { provider: string; api_key: string; model?: string }) =>
+  testProjectLlm: (pid: number, body: { provider: string; api_key?: string; model?: string; base_url?: string }) =>
     req<{ valid: boolean; message?: string; error?: string }>(`/projects/${pid}/settings/llm/test`, { method: "POST", body: JSON.stringify(body) }),
   deleteProjectLlm: (pid: number) =>
     req<any>(`/projects/${pid}/settings/llm`, { method: "DELETE" }),

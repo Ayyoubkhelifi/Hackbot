@@ -28,7 +28,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from backend.app.recon import fallbacks
-from backend.app.recon.tools import STAGES, find_tool, resolve_wordlist
+from backend.app.recon.tools import (
+    STAGES,
+    find_tool,
+    normalize_domain,
+    resolve_wordlist,
+    safe_dirname,
+)
 
 ScopeCheck = Callable[[str], Awaitable[tuple[str, str]]]
 Ingest = Callable[[list[dict]], Awaitable[dict[str, int]]]
@@ -70,6 +76,24 @@ def _read_lines(path: Path) -> list[str]:
         return []
 
 
+def _read_lines_capped(path: Path, limit: int) -> tuple[list[str], int]:
+    """Read at most `limit` non-empty lines; return (lines, total_line_count)."""
+    out: list[str] = []
+    total = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                total += 1
+                if len(out) < limit:
+                    out.append(line)
+    except OSError:
+        return [], 0
+    return out, total
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -89,11 +113,15 @@ class ReconPipeline:
         progress: Progress | None = None,
         run_id: str = "",
         disabled_tools: set[str] | None = None,
+        max_urls: int = 5000,
     ) -> None:
-        self.domain = domain.strip().lower().lstrip("*.")
-        self.outdir = Path(outdir) if outdir else Path("artifacts") / "recon" / self.domain
+        self.domain = normalize_domain(domain)
+        # Windows rejects ':' etc. in paths — never use the raw host[:port] as a dir.
+        self.outdir = Path(outdir) if outdir else (
+            Path("artifacts") / "recon" / safe_dirname(self.domain))
         self.stages = [s for s in (stages or list(STAGES)) if s in STAGES]
         self.threads = max(1, min(int(threads or 50), 100))
+        self.max_urls = max(100, min(int(max_urls or 5000), 100_000))
         self.wordlist, self.wordlist_label = resolve_wordlist(wordlist)
         self.scope_check = scope_check
         self.ingest = ingest
@@ -114,6 +142,9 @@ class ReconPipeline:
         run = RUNS.get(self.run_id)
         if run is not None:
             run["log_tail"] = self.log_lines[-40:]
+            # Live SSE snapshots read this list directly so the console keeps
+            # up between stage checkpoints (the tail alone is too short).
+            run["log_lines"] = self.log_lines
 
     async def emit(self, kind: str, data: dict) -> None:
         run = RUNS.get(self.run_id)
@@ -141,24 +172,37 @@ class ReconPipeline:
     async def stage_subdomains(self) -> list[str]:
         subs_file = self.outdir / "subdomains" / "subfinder.txt"
         all_subs = self.outdir / "subdomains" / "all_subs.txt"
+        # subfinder writes straight to the file — ensure the directory exists
+        # before spawning it (the .sh does mkdir -p up front).
+        subs_file.parent.mkdir(parents=True, exist_ok=True)
         found: list[str] = []
         binary = self._tool("subfinder")
-        if binary:
+        # subfinder cannot enumerate a host:port / IP / localhost; skip the
+        # pointless network call and keep the seeded root as the only input.
+        host_only = self.domain.split(":")[0]
+        is_ip = all(part.isdigit() for part in host_only.split(".") if part) and \
+            host_only.replace(".", "").isdigit()
+        enumerable = bool(host_only) and not is_ip and host_only != "localhost"
+        if binary and enumerable:
             code, out, err = await _run_cmd(
-                binary, "-d", self.domain, "-silent", "-o", str(subs_file), timeout=300)
+                binary, "-d", host_only, "-silent", "-o", str(subs_file), timeout=300)
             self.log("ok" if code == 0 else "err", f"subfinder exit={code} {err[:200]}")
             found = _read_lines(subs_file)
+        elif not enumerable:
+            self.log("info", f"subdomain enumeration skipped for host {self.domain} (IP/localhost/port target)")
+            _write_lines(subs_file, [])
         else:
             self.log("warn", "subfinder missing — crt.sh fallback (built-in)")
             await self.emit("recon_stage", {"stage": "subdomains", "tool": "crt.sh-fallback"})
-            found = await fallbacks.crtsh_subdomains(self.domain)
+            found = await fallbacks.crtsh_subdomains(host_only)
             _write_lines(subs_file, found)
         # seed root domain so downstream stages always have input (sh parity)
         seeds = sorted(set(found) | {self.domain})
         _write_lines(all_subs, seeds)
+        subdomain_tool = ("subfinder" if binary else "crt.sh-fallback") if enumerable else "skipped:local-target"
         self.summary.update(subdomains=len(seeds), subdomains_file=str(all_subs),
                             subdomains_preview=seeds[:50],
-                            subdomain_tool="subfinder" if binary else "crt.sh-fallback")
+                            subdomain_tool=subdomain_tool)
         await self.emit("recon_stage", {"stage": "subdomains", "count": len(seeds)})
         return seeds
 
@@ -167,15 +211,22 @@ class ReconPipeline:
         live_file = self.outdir / "subdomains" / "live.txt"
         live_urls = self.outdir / "subdomains" / "live_urls.txt"
         records: list[dict] = []
-        # scope gate: only probe hosts whose URL form is allowed
+        # scope gate: allow https or http if either scheme is in scope
         gated: list[str] = []
+        blocked_hosts = 0
         for h in seeds:
-            ok, _ = await self._scope_allows(f"https://{h}")
-            if ok:
-                gated.append(h)
+            ok_https, _ = await self._scope_allows(f"https://{h}")
+            ok_http, _ = await self._scope_allows(f"http://{h}")
+            if ok_https and ok_http:
+                gated.append(h)  # let prober try https + http
+            elif ok_https:
+                gated.append(f"https://{h}")
+            elif ok_http:
+                gated.append(f"http://{h}")
             else:
+                blocked_hosts += 1
                 self.log("warn", f"scope-blocked host skipped: {h}")
-        self.summary["scope_blocked_hosts"] = len(seeds) - len(gated)
+        self.summary["scope_blocked_hosts"] = blocked_hosts
         binary = self._tool("httpx")
         if binary and gated:
             tmp_in = self.outdir / "subdomains" / "_httpx_in.txt"
@@ -189,15 +240,20 @@ class ReconPipeline:
             for line in _read_lines(live_file):
                 try:
                     obj = json.loads(line)
+                    status = obj.get("status_code", obj.get("status-code", 0)) or 0
                     records.append({
-                        "url": obj.get("url", ""), "status": int(obj.get("status-code", 0) or 0),
+                        "url": obj.get("url", ""), "status": int(status),
                         "title": str(obj.get("title", ""))[:120],
-                        "tech": [str(t) for t in (obj.get("tech") or [])][:8],
+                        "tech": [str(t) for t in (obj.get("tech") or obj.get("technologies") or [])][:8],
                     })
-                except (ValueError, AttributeError):
+                except (ValueError, AttributeError, TypeError):
                     continue
-        elif gated:
-            self.log("warn", "httpx binary missing — built-in prober fallback")
+        if not records and gated:
+            # missing binary OR a binary that produced unusable output
+            if binary:
+                self.log("warn", "httpx produced no usable output — built-in prober fallback")
+            else:
+                self.log("warn", "httpx binary missing — built-in prober fallback")
             await self.emit("recon_stage", {"stage": "live", "tool": "httpx-lib-fallback"})
             probed = await fallbacks.live_probe(gated, max_concurrency=self.threads)
             records = [{"url": r["url"], "status": r["status"], "title": r["title"], "tech": r["tech"]} for r in probed]
@@ -221,6 +277,7 @@ class ReconPipeline:
         urls_file = self.outdir / "urls" / "katana.txt"
         all_urls = self.outdir / "urls" / "all_urls.txt"
         collected: list[str] = []
+        raw_total = 0
         binary = self._tool("katana")
         if binary and live_urls:
             tmp_in = self.outdir / "urls" / "_katana_in.txt"
@@ -230,25 +287,37 @@ class ReconPipeline:
                 "-d", "3", "-o", str(urls_file), timeout=900,
             )
             self.log("ok" if code == 0 else "err", f"katana exit={code} {err[:200]}")
-            collected = _read_lines(urls_file)
+            # A depth-3 crawl of a large site can emit 100k+ URLs; cap the
+            # in-memory work so a run always finishes and writes a summary.
+            collected, raw_total = _read_lines_capped(urls_file, self.max_urls)
+            if not collected:
+                self.log("warn", "katana produced no URLs — shallow-crawler fallback (depth 2)")
+                collected = await fallbacks.shallow_crawl(live_urls)
+                raw_total = len(collected)
+                _write_lines(urls_file, collected)
         elif live_urls:
             self.log("warn", "katana missing — shallow-crawler fallback (depth 2)")
             await self.emit("recon_stage", {"stage": "crawl", "tool": "shallow-fallback"})
             collected = await fallbacks.shallow_crawl(live_urls)
+            raw_total = len(collected)
             _write_lines(urls_file, collected)
+        collected = sorted(set(collected))
+        if raw_total > len(collected) or raw_total > self.max_urls:
+            self.log("warn", f"crawl output capped at {self.max_urls} URLs "
+                             f"({raw_total} discovered, {len(collected)} kept for this run)")
         # scope-gate crawled URLs before keeping/importing (backend is authoritative)
         kept: list[str] = []
         for u in collected:
             ok, _ = await self._scope_allows(u)
             if ok:
                 kept.append(u)
-        self.summary["crawled_raw"] = len(collected)
+        self.summary["crawled_raw"] = raw_total
+        self.summary["crawled_kept"] = len(kept)
         self.summary["crawled_blocked"] = len(collected) - len(kept)
-        kept = sorted(set(kept))
+        self.summary["crawl_truncated"] = raw_total > self.max_urls
         _write_lines(all_urls, kept)
         # derived filters (sh parity, pure-python)
         if kept:
-            blob = "\n".join(kept)
             import re as _re
             _write_lines(self.outdir / "urls" / "interesting_extensions.txt",
                          [u for u in kept if _re.search(r"\.(json|xml|env|bak|zip|log|sql)(\?|$)", u, _re.I)])
@@ -317,6 +386,12 @@ class ReconPipeline:
                                                 "response": f"ffuf hit length={r.get('length', 0)}"}])
             except (OSError, ValueError):
                 continue
+            # Stream partial brute-force progress so the dashboard fills in
+            # while the remaining hosts are still being fuzzed.
+            self.summary["ffuf"] = {"ran": ran, "hits": hits,
+                                    "wordlist": self.wordlist_label, "items": ffuf_hits[:100]}
+            await self.emit("recon_stage", {"stage": "bruteforce", "ran": ran, "hits": hits,
+                                            "items": ffuf_hits[-20:]})
         self.summary.update(ffuf={"ran": ran, "hits": hits, "wordlist": self.wordlist_label, "items": ffuf_hits[:100]})
         await self.emit("recon_stage", {"stage": "bruteforce", "ran": ran, "hits": hits})
         return {"ran": ran, "hits": hits}
@@ -334,6 +409,15 @@ class ReconPipeline:
         if not live_urls:
             self.summary.update(nuclei="skipped:no-live-hosts")
             return {"findings": 0}
+        # Templates are a separate download from the binary. Skip instead of
+        # letting nuclei sit in an interactive update check for minutes.
+        from pathlib import Path as _Path
+        import os as _os
+        tmpl = _Path(_os.environ.get("NUCLEI_TEMPLATES", "") or (_Path.home() / "nuclei-templates"))
+        if not (tmpl / "http").is_dir():
+            self.log("warn", "nuclei templates missing — stage skipped (install/update via recon toolchain)")
+            self.summary.update(nuclei="skipped:no-templates")
+            return {"findings": 0}
         tmp_in = self.outdir / "scans" / "_nuclei_in.txt"
         gated = []
         for u in live_urls:
@@ -346,7 +430,9 @@ class ReconPipeline:
             return {"findings": 0}
         code, out, err = await _run_cmd(
             binary, "-l", str(tmp_in), "-severity", "low,medium,high,critical",
-            "-jsonl", "-o", str(out_jsonl), timeout=1800,
+            "-jsonl", "-o", str(out_jsonl), "-duc", "-no-interactsh",
+            "-silent", "-timeout", "10", "-retries", "1",
+            "-c", str(min(self.threads, 25)), timeout=1200,
         )
         self.log("ok" if code == 0 else "err", f"nuclei exit={code} {err[:200]}")
         findings: list[dict] = []
@@ -369,39 +455,79 @@ class ReconPipeline:
             self.summary["nuclei_imported"] = res
         return {"findings": len(findings)}
 
+    async def _safe_stage(self, name: str, awaitable: Awaitable[Any]) -> Any:
+        """Run one stage; a failure is logged and the run continues (recon.sh parity)."""
+        try:
+            return await awaitable
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:  # never let one tool kill the whole run
+            self.log("err", f"stage {name} failed: {type(ex).__name__}: {ex}")
+            self.summary.setdefault("stage_errors", {})[name] = f"{type(ex).__name__}: {ex}"[:500]
+            return None
+
     # -- driver --------------------------------------------------------------
     async def run(self) -> dict[str, Any]:
         t0 = time.time()
-        (self.outdir / "logs").mkdir(parents=True, exist_ok=True)
+        for sub in ("subdomains", "urls", "scans", "ffuf", "logs"):
+            (self.outdir / sub).mkdir(parents=True, exist_ok=True)
         self.log("info", f"recon started domain={self.domain} stages={self.stages}")
         await self.emit("recon_stage", {"stage": "started", "domain": self.domain})
-        seeds = await self.stage_subdomains() if "subdomains" in self.stages else [self.domain]
-        live = await self.stage_live(seeds) if "live" in self.stages else []
-        live_urls = [r["url"] for r in live] if live and isinstance(live[0], dict) else []
+
+        seeds: list[str] = [self.domain]
+        if "subdomains" in self.stages:
+            seeds = await self._safe_stage("subdomains", self.stage_subdomains()) or [self.domain]
+
+        live: list[dict] = []
+        if "live" in self.stages:
+            live = await self._safe_stage("live", self.stage_live(seeds)) or []
+        live_urls = [r["url"] for r in live if isinstance(r, dict) and r.get("url")]
         if "live" not in self.stages and seeds:
-            live_urls = [f"https://{s}" for s in seeds[:10]]
-        urls = await self.stage_crawl(live_urls) if "crawl" in self.stages else []
+            live_urls = []
+            for s in seeds[:10]:
+                ok_https, _ = await self._scope_allows(f"https://{s}")
+                ok_http, _ = await self._scope_allows(f"http://{s}")
+                if ok_https:
+                    live_urls.append(f"https://{s}")
+                elif ok_http:
+                    live_urls.append(f"http://{s}")
+
+        if "crawl" in self.stages:
+            await self._safe_stage("crawl", self.stage_crawl(live_urls))
         if "bruteforce" in self.stages:
-            await self.stage_bruteforce(live_urls or [f"https://{self.domain}"])
+            await self._safe_stage("bruteforce",
+                                   self.stage_bruteforce(live_urls or [f"https://{self.domain}"]))
         if "scan" in self.stages:
-            await self.stage_scan(live_urls)
+            await self._safe_stage("scan", self.stage_scan(live_urls))
+
         dur = int(time.time() - t0)
         self.summary.update(duration_s=dur, outdir=str(self.outdir),
                             wordlist=f"{self.wordlist} ({self.wordlist_label})")
         summary_file = self.outdir / "SUMMARY.txt"
+        summary_file.parent.mkdir(parents=True, exist_ok=True)
+        nuclei_count = self.summary.get("nuclei")
+        nuclei_count = nuclei_count.get("findings", 0) if isinstance(nuclei_count, dict) else 0
         summary_file.write_text(
             f"Recon Summary for {self.domain}\n==========================\n"
             f"Run date:        {_now()}\nDuration:        {dur}s\n"
             f"Subdomains:      {self.summary.get('subdomains', 0)}\n"
             f"Live hosts:      {self.summary.get('live_hosts', 0)}\n"
             f"URLs collected:  {self.summary.get('urls', 0)}\n"
-            f"Nuclei findings: {(self.summary.get('nuclei') or {}).get('findings', 0) if isinstance(self.summary.get('nuclei'), dict) else 0}\n"
+            f"Nuclei findings: {nuclei_count}\n"
             f"Scope-blocked hosts: {self.summary.get('scope_blocked_hosts', 0)}\n"
             f"Full log:        {self.outdir / 'logs' / 'recon.log'}\n",
             encoding="utf-8",
         )
         (self.outdir / "logs" / "recon.log").write_text("\n".join(self.log_lines) + "\n", encoding="utf-8")
         self.summary["summary_file"] = str(summary_file)
+        # machine-readable copy so the dashboard/API can reload a completed run
+        summary_json = self.outdir / "summary.json"
+        try:
+            self.summary["log_tail"] = self.log_lines[-40:]
+            summary_json.write_text(json.dumps(self.summary, indent=2, default=str), encoding="utf-8")
+            self.summary["summary_json"] = str(summary_json)
+        except OSError as ex:
+            self.log("err", f"could not write summary.json: {ex}")
         self.summary["log_tail"] = self.log_lines[-40:]
         self.log("info", f"recon complete in {dur}s")
         await self.emit("recon_done", {"summary": self.summary})

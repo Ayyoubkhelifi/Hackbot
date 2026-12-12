@@ -88,10 +88,12 @@ export function LiveTerminal({ pid }: { pid: number }) {
     }
   };
 
+  const [agentMode, setAgentMode] = useState<"supervised" | "autonomous">("supervised");
+
   const handleLaunch = async () => {
     try {
       setBusyAction(true);
-      const res = await api.launchAgent(pid, { max_steps: 15 });
+      const res = await api.launchAgent(pid, { max_steps: 30, mode: agentMode });
       setStatus(res.status || "starting");
     } catch (e) {
       alert(`Launch failed: ${e}`);
@@ -136,6 +138,14 @@ export function LiveTerminal({ pid }: { pid: number }) {
           )}
           <button className="small danger" onClick={() => handleControl("stop")} disabled={busyAction || status === "idle" || status === "completed"}>
             ⏹ Stop
+          </button>
+          <button
+            type="button"
+            className={`chip small${agentMode === "autonomous" ? " active" : ""}`}
+            onClick={() => setAgentMode((m) => (m === "supervised" ? "autonomous" : "supervised"))}
+            title="Toggle Supervised (asks approval) vs Autonomous (no permission prompts)"
+          >
+            {agentMode === "autonomous" ? "⚡ Autonomous" : "🛡 Supervised"}
           </button>
           <button className="small" onClick={handleLaunch} disabled={busyAction}>
             🚀 Re-Launch

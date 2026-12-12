@@ -22,19 +22,20 @@ from backend.app.evidence.redaction import redact_text
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 OPENROUTER_MODELS_URL = f"{OPENROUTER_BASE}/models"
 OPENROUTER_CHAT_URL = f"{OPENROUTER_BASE}/chat/completions"
+DEFAULT_OPENROUTER_MODEL = "openrouter/free"
 
-SUPPORTED_PROVIDERS = ("openai", "anthropic", "gemini", "openrouter", "none")
+SUPPORTED_PROVIDERS = ("openai", "anthropic", "gemini", "openrouter", "custom", "none")
 
 # Fallback ids used when the live OpenRouter catalog is unreachable.
 OPENROUTER_FALLBACK_MODELS: list[str] = [
+    "openrouter/free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4-pro",
     "openai/gpt-4o-mini",
     "openai/gpt-4o",
-    "anthropic/claude-3.5-sonnet",
-    "google/gemini-flash-1.5",
-    "meta-llama/llama-3.3-70b-instruct",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "mistralai/mistral-large",
-    "deepseek/deepseek-chat",
 ]
 
 # Cached live catalog: {"fetched_at": float, "models": [...]}
@@ -46,6 +47,7 @@ _runtime_llm_config: dict[str, str] = {
     "provider": "",
     "api_key": "",
     "model": "",
+    "base_url": "",
 }
 
 
@@ -58,13 +60,27 @@ def mask_key(k: str) -> str:
     return f"{k[:6]}••••••••{k[-4:]}"
 
 
+def _env_key_for(provider: str) -> str:
+    if provider == "openrouter":
+        return getattr(settings, "openrouter_api_key", "") or os.environ.get("OPENROUTER_API_KEY", "")
+    if provider == "anthropic":
+        return settings.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+    if provider == "openai":
+        return settings.openai_api_key or os.environ.get("OPENAI_API_KEY", "")
+    if provider == "gemini":
+        return settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
+    if provider == "custom":
+        return getattr(settings, "custom_llm_api_key", "") or os.environ.get("CUSTOM_LLM_API_KEY", "")
+    return ""
+
+
 def get_configured_provider(project_id: int | None = None, session=None) -> tuple[str, str, str]:
     """Detect configured LLM provider, API key, and model.
 
     Priority:
     1. Per-project override (when use_global_llm=False and a key is stored)
     2. Runtime config set via Dashboard UI (global)
-    3. Settings / Environment variables (global)
+    3. Settings / Environment variables (global, honoring AI_PROVIDER)
 
     Returns:
         (provider_name, api_key, model_name)
@@ -79,6 +95,8 @@ def get_configured_provider(project_id: int | None = None, session=None) -> tupl
             pass
 
     # 2. Runtime UI config (global)
+    if _runtime_llm_config["provider"] == "none":
+        return "none", "", ""
     if _runtime_llm_config["provider"] and _runtime_llm_config["api_key"]:
         return (
             _runtime_llm_config["provider"],
@@ -86,22 +104,20 @@ def get_configured_provider(project_id: int | None = None, session=None) -> tupl
             _runtime_llm_config["model"],
         )
 
-    # 2. Environment / Settings
-    openrouter_key = getattr(settings, "openrouter_api_key", "") or os.environ.get("OPENROUTER_API_KEY", "")
-    if openrouter_key:
-        return "openrouter", openrouter_key, settings.ai_model or _default_model_for("openrouter")
+    # 3. Environment / Settings
+    preferred = (getattr(settings, "ai_provider", "") or os.environ.get("AI_PROVIDER", "") or "auto").lower().strip()
+    if preferred == "none":
+        return "none", "", ""
 
-    anthropic_key = settings.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-    if anthropic_key:
-        return "anthropic", anthropic_key, settings.ai_model or "claude-3-5-sonnet-20241022"
+    if preferred in ("openrouter", "anthropic", "openai", "gemini", "custom"):
+        pref_key = _env_key_for(preferred)
+        if pref_key:
+            return preferred, pref_key, settings.ai_model or _default_model_for(preferred)
 
-    openai_key = settings.openai_api_key or os.environ.get("OPENAI_API_KEY", "")
-    if openai_key:
-        return "openai", openai_key, settings.ai_model or "gpt-4o-mini"
-
-    gemini_key = settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
-    if gemini_key:
-        return "gemini", gemini_key, settings.ai_model or "gemini-1.5-flash"
+    for prov in ("openrouter", "anthropic", "openai", "gemini", "custom"):
+        k = _env_key_for(prov)
+        if k:
+            return prov, k, settings.ai_model or _default_model_for(prov)
 
     return "none", "", ""
 
@@ -167,16 +183,26 @@ def get_llm_status(project_id: int | None = None, session=None) -> dict[str, Any
     if project_id is not None and not use_global and is_active:
         source = "project_override"
     else:
-        source = "dashboard_ui" if _runtime_llm_config["provider"] else ("env" if is_active else "none")
+        source = "dashboard_ui" if _runtime_llm_config["provider"] and _runtime_llm_config["provider"] != "none" else ("env" if is_active else "none")
+    base_url = _get_custom_base_url() if provider == "custom" else ""
     return {
         "configured": is_active,
         "provider": provider,
         "masked_key": mask_key(key),
         "model": model or _default_model_for(provider),
+        "base_url": base_url,
         "source": source,
         "project_id": project_id,
         "use_global_llm": use_global,
     }
+
+
+def _get_custom_base_url() -> str:
+    return (
+        _runtime_llm_config.get("base_url")
+        or getattr(settings, "custom_llm_base_url", "")
+        or os.environ.get("CUSTOM_LLM_BASE_URL", "")
+    ).strip().rstrip("/")
 
 
 def _default_model_for(provider: str) -> str:
@@ -187,7 +213,9 @@ def _default_model_for(provider: str) -> str:
     elif provider == "gemini":
         return "gemini-1.5-flash"
     elif provider == "openrouter":
-        return "openai/gpt-4o-mini"
+        return DEFAULT_OPENROUTER_MODEL
+    elif provider == "custom":
+        return "deepseek-chat"
     return ""
 
 
@@ -198,96 +226,155 @@ def get_supported_providers() -> list[dict[str, str]]:
         {"id": "anthropic", "label": "Anthropic Claude", "default_model": _default_model_for("anthropic"), "key_prefix": "sk-ant-"},
         {"id": "openai", "label": "OpenAI GPT", "default_model": _default_model_for("openai"), "key_prefix": "sk-"},
         {"id": "gemini", "label": "Google Gemini", "default_model": _default_model_for("gemini"), "key_prefix": "AIza"},
+        {"id": "custom", "label": "External / Custom OpenAI-compatible", "default_model": _default_model_for("custom"), "key_prefix": "sk-"},
     ]
 
 
-def set_runtime_llm_config(provider: str, api_key: str, model: str = "", persist_env: bool = True) -> dict[str, Any]:
-    """Save API key and provider from Dashboard UI and persist to local .env."""
+def _resolve_env_path() -> Path:
+    root_env = Path(__file__).resolve().parents[3] / ".env"
+    if root_env.parent.is_dir():
+        return root_env
+    env_path = Path(".env")
+    if not env_path.exists() and Path("backend/.env").exists():
+        return Path("backend/.env")
+    return env_path
+
+
+def _sync_settings_in_memory(provider: str, key: str, model: str, base_url: str = "") -> None:
+    """Keep Pydantic settings object synchronized with runtime updates."""
+    settings.ai_provider = provider or "auto"
+    settings.ai_model = model
+    if provider == "openrouter":
+        settings.openrouter_api_key = key
+    elif provider == "anthropic":
+        settings.anthropic_api_key = key
+    elif provider == "openai":
+        settings.openai_api_key = key
+    elif provider == "gemini":
+        settings.gemini_api_key = key
+    elif provider == "custom":
+        settings.custom_llm_api_key = key
+        if base_url:
+            settings.custom_llm_base_url = base_url
+
+
+def set_runtime_llm_config(
+    provider: str,
+    api_key: str = "",
+    model: str = "",
+    persist_env: bool = True,
+    base_url: str = "",
+) -> dict[str, Any]:
+    """Save API key, model, and provider from Dashboard UI and persist to local .env."""
     global _runtime_llm_config
     prov = provider.lower().strip()
-    key = api_key.strip()
-    mod = model.strip() or _default_model_for(prov)
-
     if prov not in SUPPORTED_PROVIDERS:
         raise ValueError(f"Unsupported provider: {provider}")
+
+    # Allow updating model/base_url while reusing an already-saved key for the same provider
+    key = api_key.strip()
+    if not key and prov != "none":
+        cur_prov, cur_key, _ = get_configured_provider()
+        if cur_prov == prov and cur_key:
+            key = cur_key
+        else:
+            key = _env_key_for(prov)
+
+    mod = model.strip() or _default_model_for(prov)
+    burl = base_url.strip().rstrip("/") or (_get_custom_base_url() if prov == "custom" else "")
 
     _runtime_llm_config = {
         "provider": prov if key else "none",
         "api_key": key,
         "model": mod,
+        "base_url": burl,
     }
 
-    # Optionally persist to .env
     if persist_env and key and prov != "none":
-        _persist_key_to_env(prov, key, mod)
+        _sync_settings_in_memory(prov, key, mod, burl)
+        _persist_key_to_env(prov, key, mod, burl)
 
     return get_llm_status()
 
 
-def clear_runtime_llm_config() -> dict[str, Any]:
+def clear_runtime_llm_config(clear_persisted: bool = False) -> dict[str, Any]:
     """Clear in-app API key and revert to heuristic mode."""
     global _runtime_llm_config
-    _runtime_llm_config = {"provider": "", "api_key": "", "model": ""}
+    _runtime_llm_config = {"provider": "none", "api_key": "", "model": "", "base_url": ""}
+    if clear_persisted:
+        settings.ai_provider = "none"
+        settings.ai_model = ""
+        _persist_env_vars({"AI_PROVIDER": "none", "AI_MODEL": ""})
     return get_llm_status()
 
 
-def _persist_key_to_env(provider: str, key: str, model: str) -> None:
-    """Best-effort update of local .env file so keys survive restarts."""
+def _persist_env_vars(updates: dict[str, str]) -> None:
+    """Best-effort update of key=value pairs in local .env file."""
     try:
-        env_path = Path(".env")
-        if not env_path.exists():
-            backend_env = Path("backend/.env")
-            if backend_env.exists():
-                env_path = backend_env
-
+        env_path = _resolve_env_path()
         content = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
         lines = content.splitlines()
-
-        var_map = {
-            "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY",
-            "gemini": "GEMINI_API_KEY",
-            "openrouter": "OPENROUTER_API_KEY",
-        }
-        target_var = var_map.get(provider)
-        if not target_var:
-            return
-
+        seen: set[str] = set()
         new_lines: list[str] = []
-        found_key = False
-        found_model = False
 
         for line in lines:
-            if line.startswith(f"{target_var}="):
-                new_lines.append(f"{target_var}={key}")
-                found_key = True
-            elif line.startswith("AI_MODEL=") and model:
-                new_lines.append(f"AI_MODEL={model}")
-                found_model = True
-            else:
+            matched = False
+            for k, v in updates.items():
+                if line.startswith(f"{k}="):
+                    new_lines.append(f"{k}={v}")
+                    seen.add(k)
+                    matched = True
+                    break
+            if not matched:
                 new_lines.append(line)
 
-        if not found_key:
-            new_lines.append(f"{target_var}={key}")
-        if model and not found_model:
-            new_lines.append(f"AI_MODEL={model}")
+        for k, v in updates.items():
+            if k not in seen:
+                new_lines.append(f"{k}={v}")
 
         env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     except Exception:
         pass
 
 
-async def test_llm_connection(provider: str, key: str, model: str = "") -> dict[str, Any]:
+def _persist_key_to_env(provider: str, key: str, model: str, base_url: str = "") -> None:
+    """Best-effort update of local .env file so keys, provider, and model survive restarts."""
+    var_map = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "custom": "CUSTOM_LLM_API_KEY",
+    }
+    target_var = var_map.get(provider)
+    if not target_var:
+        return
+    updates = {
+        target_var: key,
+        "AI_PROVIDER": provider,
+        "AI_MODEL": model,
+    }
+    if provider == "custom" and base_url:
+        updates["CUSTOM_LLM_BASE_URL"] = base_url
+    _persist_env_vars(updates)
+
+
+async def test_llm_connection(provider: str, key: str, model: str = "", base_url: str = "") -> dict[str, Any]:
     """Perform a lightweight test request to verify API key validity."""
     prov = provider.lower().strip()
     k = key.strip()
+    if not k:
+        cur_prov, cur_key, _ = get_configured_provider()
+        if cur_prov == prov and cur_key:
+            k = cur_key
     m = model.strip() or _default_model_for(prov)
+    burl = base_url.strip().rstrip("/") or (_get_custom_base_url() if prov == "custom" else "")
 
     if not k:
         return {"valid": False, "error": "API key cannot be empty"}
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=15.0) as client:
             if prov == "openai":
                 resp = await client.post(
                     "https://api.openai.com/v1/chat/completions",
@@ -345,21 +432,44 @@ async def test_llm_connection(provider: str, key: str, model: str = "") -> dict[
                     return {"valid": True, "message": f"Successfully authenticated with OpenRouter ({m})"}
                 return {"valid": False, "error": f"OpenRouter error {resp.status_code}: {resp.text[:300]}"}
 
+            elif prov == "custom":
+                if not burl:
+                    return {"valid": False, "error": "Base URL is required for custom OpenAI-compatible provider"}
+                chat_url = burl if burl.endswith("/chat/completions") else f"{burl}/chat/completions"
+                resp = await client.post(
+                    chat_url,
+                    headers={"Authorization": f"Bearer {k}", "Content-Type": "application/json"},
+                    json={
+                        "model": m,
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "max_tokens": 5,
+                    },
+                )
+                if resp.status_code == 200:
+                    return {"valid": True, "message": f"Successfully authenticated with custom provider ({m})"}
+                return {"valid": False, "error": f"Custom provider error {resp.status_code}: {resp.text[:300]}"}
+
             return {"valid": False, "error": f"Unsupported provider: {prov}"}
     except Exception as ex:
         return {"valid": False, "error": f"Connection error: {str(ex)}"}
 
 
-async def query_llm(prompt: str, system_prompt: str = "", project_id: int | None = None) -> Optional[str]:
+async def query_llm(
+    prompt: str,
+    system_prompt: str = "",
+    project_id: int | None = None,
+    max_tokens: int = 2400,
+) -> Optional[str]:
     """Execute LLM completion using the currently active provider and key."""
     provider, key, model = get_configured_provider(project_id=project_id)
     if provider == "none" or not key:
         return None
 
     sanitized_prompt, _ = redact_text(prompt)
+    sys_msg = system_prompt or "You are an ethical web security researcher assessing an authorized lab target."
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
             if provider == "openai":
                 m = model or "gpt-4o-mini"
                 resp = await client.post(
@@ -368,11 +478,11 @@ async def query_llm(prompt: str, system_prompt: str = "", project_id: int | None
                     json={
                         "model": m,
                         "messages": [
-                            {"role": "system", "content": system_prompt or "You are an ethical web security researcher assessing an authorized lab target."},
+                            {"role": "system", "content": sys_msg},
                             {"role": "user", "content": sanitized_prompt},
                         ],
                         "temperature": 0.2,
-                        "max_tokens": 800,
+                        "max_tokens": max_tokens,
                     },
                 )
                 if resp.status_code == 200:
@@ -385,9 +495,9 @@ async def query_llm(prompt: str, system_prompt: str = "", project_id: int | None
                     headers={"x-api-key": key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"},
                     json={
                         "model": m,
-                        "system": system_prompt or "You are an ethical web security researcher assessing an authorized lab target.",
+                        "system": sys_msg,
                         "messages": [{"role": "user", "content": sanitized_prompt}],
-                        "max_tokens": 800,
+                        "max_tokens": max_tokens,
                     },
                 )
                 if resp.status_code == 200:
@@ -398,7 +508,7 @@ async def query_llm(prompt: str, system_prompt: str = "", project_id: int | None
                 resp = await client.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={key}",
                     headers={"Content-Type": "application/json"},
-                    json={"contents": [{"parts": [{"text": f"{system_prompt}\n\n{sanitized_prompt}"}]}]},
+                    json={"contents": [{"parts": [{"text": f"{sys_msg}\n\n{sanitized_prompt}"}]}]},
                 )
                 if resp.status_code == 200:
                     return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -412,11 +522,33 @@ async def query_llm(prompt: str, system_prompt: str = "", project_id: int | None
                     json={
                         "model": m,
                         "messages": [
-                            {"role": "system", "content": system_prompt or "You are an ethical web security researcher assessing an authorized lab target."},
+                            {"role": "system", "content": sys_msg},
                             {"role": "user", "content": sanitized_prompt},
                         ],
                         "temperature": 0.2,
-                        "max_tokens": 800,
+                        "max_tokens": max_tokens,
+                    },
+                )
+                if resp.status_code == 200:
+                    return resp.json()["choices"][0]["message"]["content"]
+
+            elif provider == "custom":
+                burl = _get_custom_base_url()
+                if not burl:
+                    return None
+                chat_url = burl if burl.endswith("/chat/completions") else f"{burl}/chat/completions"
+                m = model or _default_model_for("custom")
+                resp = await client.post(
+                    chat_url,
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={
+                        "model": m,
+                        "messages": [
+                            {"role": "system", "content": sys_msg},
+                            {"role": "user", "content": sanitized_prompt},
+                        ],
+                        "temperature": 0.2,
+                        "max_tokens": max_tokens,
                     },
                 )
                 if resp.status_code == 200:

@@ -17,7 +17,7 @@ import sys
 import httpx
 
 from backend.app.recon.pipeline import STAGES, ReconPipeline
-from backend.app.recon.tools import resolve_wordlist
+from backend.app.recon.tools import normalize_domain, resolve_wordlist, valid_domain
 
 
 def _confirm(domain: str, assume_yes: bool) -> bool:
@@ -65,9 +65,14 @@ async def _amain(argv: list[str] | None) -> int:
     ap.add_argument("--threads", type=int, default=50)
     ap.add_argument("--wordlist", default="")
     ap.add_argument("--outdir", default="")
+    ap.add_argument("--max-urls", type=int, default=5000, help="cap on crawled URLs kept per run")
     ap.add_argument("-y", "--yes", action="store_true", help="authorization confirmed (non-interactive)")
     args = ap.parse_args(argv)
 
+    args.domain = normalize_domain(args.domain)
+    if not args.domain or not valid_domain(args.domain):
+        print("A valid domain/host is required (e.g. target.com or localhost:3000).", file=sys.stderr)
+        return 1
     if not _confirm(args.domain, args.yes):
         print("Authorization not confirmed. Aborting.", file=sys.stderr)
         return 1
@@ -93,7 +98,8 @@ async def _amain(argv: list[str] | None) -> int:
         wiring = {"scope_check": sc, "ingest": ing, "progress": prog}
 
     pipe = ReconPipeline(domain=args.domain, outdir=args.outdir, stages=stages,
-                         threads=args.threads, wordlist=args.wordlist, **wiring)
+                         threads=args.threads, wordlist=args.wordlist,
+                         max_urls=args.max_urls, **wiring)
     summary = await pipe.run()
     print(f"[+] done in {summary.get('duration_s')}s -> {summary.get('summary_file')}")
     return 0

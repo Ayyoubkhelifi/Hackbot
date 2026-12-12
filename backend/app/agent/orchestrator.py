@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import json
+import re
 from typing import Any, Optional
 from urllib.parse import urlparse
 import uuid
@@ -16,7 +18,7 @@ from sqlmodel import Session, select
 from backend.app.agent.telemetry import event_bus
 from backend.app.audit.service import log as audit_log
 from backend.app.db.models import (
-    Asset, Endpoint, Evidence, Exchange, Hypothesis, Parameter, Project, ScopeRule, Test, VulnClass,
+    Asset, Endpoint, Evidence, Exchange, Finding, Hypothesis, Parameter, Project, ScopeRule, Test, VulnClass,
 )
 from backend.app.db.session import get_db_session
 from backend.app.evidence import validation as V
@@ -25,12 +27,21 @@ from backend.app.scope.engine import evaluate_scope, normalize_path_template, no
 
 
 class AgentRunState:
-    def __init__(self, run_id: str, project_id: int, focus_vuln_ids: list[int], enabled_tools: list[str], max_steps: int = 15) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        project_id: int,
+        focus_vuln_ids: list[int],
+        enabled_tools: list[str],
+        max_steps: int = 15,
+        mode: str = "supervised",
+    ) -> None:
         self.run_id = run_id
         self.project_id = project_id
         self.focus_vuln_ids = focus_vuln_ids
         self.enabled_tools = enabled_tools
         self.max_steps = max_steps
+        self.mode = mode if mode in ("supervised", "autonomous") else "supervised"
         self.status = "idle"  # idle | recon | analyzing | testing | waiting_approval | paused | completed | stopped | error
         self.current_thought = ""
         self.active_step = 0
@@ -47,6 +58,7 @@ class AgentRunState:
             "run_id": self.run_id,
             "project_id": self.project_id,
             "status": self.status,
+            "mode": self.mode,
             "current_thought": self.current_thought,
             "active_step": self.active_step,
             "max_steps": self.max_steps,
@@ -65,7 +77,14 @@ class AgentOrchestrator:
     def get_run(self, project_id: int) -> Optional[AgentRunState]:
         return self.runs.get(project_id)
 
-    async def launch(self, project_id: int, focus_vuln_ids: list[int] | None = None, enabled_tools: list[str] | None = None, max_steps: int = 15) -> dict[str, Any]:
+    async def launch(
+        self,
+        project_id: int,
+        focus_vuln_ids: list[int] | None = None,
+        enabled_tools: list[str] | None = None,
+        max_steps: int = 15,
+        mode: str = "supervised",
+    ) -> dict[str, Any]:
         # Stop any active run for this project first
         if project_id in self.runs:
             existing = self.runs[project_id]
@@ -79,6 +98,7 @@ class AgentOrchestrator:
             focus_vuln_ids=focus_vuln_ids or [],
             enabled_tools=enabled_tools or ["httpx"],
             max_steps=max_steps,
+            mode=mode,
         )
         self.runs[project_id] = state
 
@@ -190,18 +210,20 @@ class AgentOrchestrator:
                 return
 
             sys_prompt = (
-                "You are an expert application security architect and bug bounty strategist assisting an authorized researcher. "
-                "Analyze the operator's directive against the mapped attack surface and existing hypotheses. "
-                "Focus on: (1) root-cause patterns, (2) how multiple weaknesses can chain together into higher-impact attack paths, "
-                "and (3) safe, deterministic verification steps (e.g. A/B differential checks, scope-guarded replays). "
-                "Keep your response concise, structured, and high-signal."
+                "You are an expert application security architect and senior bug bounty strategist assisting an authorized researcher. "
+                "Analyze the operator's directive thoroughly against the mapped attack surface and existing hypotheses. "
+                "DO NOT abbreviate, skip steps, or stop at surface-level observations. "
+                "Focus on: (1) hidden/complex root-cause patterns (business logic, state machines, auth/tenant boundaries, parser differentials, race conditions), "
+                "(2) chaining 2+ weaknesses together to elevate impact to maximum severity, "
+                "and (3) concrete, scope-guarded verification steps (A/B differential checks, parameter/header comparisons). "
+                "Provide a complete, detailed, structured analysis."
             )
             user_prompt = (
                 f"Operator Directive:\n{directive}\n\n"
                 f"Mapped Endpoints ({len(eps)}):\n{ep_summary or '(none yet)'}\n\n"
                 f"Existing Hypotheses ({len(hyps)}):\n{hyp_summary or '(none yet)'}"
             )
-            reply = await query_llm(user_prompt, system_prompt=sys_prompt, project_id=project_id)
+            reply = await query_llm(user_prompt, system_prompt=sys_prompt, project_id=project_id, max_tokens=3000)
             if reply:
                 await event_bus.publish(project_id, "thought", {
                     "run_id": "interactive",
@@ -212,8 +234,128 @@ class AgentOrchestrator:
         except Exception as ex:
             await event_bus.publish(project_id, "log", {"level": "warn", "msg": f"Directive AI analysis note: {ex}"})
 
+    @staticmethod
+    def _parse_json_list(raw: str) -> list[dict[str, Any]]:
+        """Extract a JSON array of objects from an LLM response (handles markdown fences)."""
+        if not raw:
+            return []
+        cleaned = raw.strip()
+        fence = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", cleaned, re.IGNORECASE)
+        if fence:
+            cleaned = fence.group(1)
+        else:
+            bracket = re.search(r"(\[[\s\S]*\])", cleaned)
+            if bracket:
+                cleaned = bracket.group(1)
+        try:
+            data = json.loads(cleaned)
+            return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    async def _deep_llm_discovery(
+        self,
+        state: AgentRunState,
+        provider: str,
+        surface_observations: list[dict[str, Any]],
+    ) -> list[Hypothesis]:
+        """Use the configured LLM iteratively to uncover hidden, complex, non-obvious vulnerabilities."""
+        if provider == "none":
+            return []
+
+        from backend.app.agent.llm import query_llm
+
+        created: list[Hypothesis] = []
+        rounds = max(1, min(3, state.max_steps // 5 or 1))
+        focus_angles = [
+            "Authorization, multi-tenant isolation, IDOR/BOLA, BFLA, and privilege escalation paths",
+            "Business logic flaws, multi-step workflow/state-machine bypasses, race conditions (TOCTOU), and mass assignment",
+            "Parser/normalization differentials, secondary-context injections, SSRF/redirect pivots, and token/session weaknesses",
+        ]
+
+        for idx in range(rounds):
+            await self._wait_if_paused(state)
+            angle = focus_angles[idx % len(focus_angles)]
+            with get_db_session() as s:
+                assets = s.exec(select(Asset).where(Asset.project_id == state.project_id)).all()
+                aids = [a.id for a in assets]
+                eps = s.exec(select(Endpoint).where(Endpoint.asset_id.in_(aids))).all() if aids else []
+                hyps = s.exec(select(Hypothesis).where(Hypothesis.project_id == state.project_id)).all()
+
+                ep_lines = []
+                for e in eps[:60]:
+                    params = [p.name for p in s.exec(select(Parameter).where(Parameter.endpoint_id == e.id)).all()]
+                    p_str = f" params={params}" if params else ""
+                    ep_lines.append(f"- #{e.id} {e.method} {e.path_template}{p_str} (priority={e.priority or 'auto'})")
+                hyp_lines = [f"- {h.title} [{h.category}]" for h in hyps[:40]]
+
+            obs_lines = [
+                f"- {o['method']} {o['url']} -> {o['status']} headers={o.get('headers', {})} snippet={o.get('snippet', '')[:160]}"
+                for o in surface_observations[:25]
+            ]
+
+            sys_prompt = (
+                "You are a senior application security researcher conducting a thorough, authorized assessment. "
+                "DO NOT abbreviate, skip edge cases, or repeat obvious existing hypotheses. "
+                "Your goal is to uncover HIDDEN, COMPLEX vulnerabilities from the mapped endpoints, parameters, and HTTP observations. "
+                "Return ONLY a JSON array (3 to 6 items) of objects with keys: "
+                "\"title\" (concise name), \"category\" (vulnerability class), \"endpoint_id\" (int or null), "
+                "\"rationale\" (detailed technical hypothesis + safe differential verification steps), \"impact\" (high|critical|medium)."
+            )
+            user_prompt = (
+                f"Deep-Dive Focus Angle ({idx + 1}/{rounds}): {angle}\n\n"
+                f"Mapped Endpoints ({len(ep_lines)}):\n" + ("\n".join(ep_lines) or "(none)") + "\n\n"
+                f"Observed HTTP Responses:\n" + ("\n".join(obs_lines) or "(none)") + "\n\n"
+                f"Already Recorded Hypotheses (DO NOT duplicate):\n" + ("\n".join(hyp_lines) or "(none)")
+            )
+
+            await self._emit_thought(state, f"Deep-dive pass {idx + 1}/{rounds} ({provider.upper()}): hunting hidden bugs in {angle}...")
+            raw = await query_llm(user_prompt, system_prompt=sys_prompt, project_id=state.project_id, max_tokens=2800)
+            items = self._parse_json_list(raw or "")
+            if not items:
+                continue
+
+            with get_db_session() as s:
+                for item in items:
+                    title = str(item.get("title", "")).strip()[:200]
+                    category = str(item.get("category", "Complex Logic")).strip()[:80]
+                    rationale = str(item.get("rationale", "")).strip()
+                    impact = str(item.get("impact", "high")).strip().lower()
+                    ep_id = item.get("endpoint_id")
+                    if not isinstance(ep_id, int):
+                        ep_id = None
+                    if not title or not rationale:
+                        continue
+                    exists = s.exec(select(Hypothesis).where(
+                        Hypothesis.project_id == state.project_id,
+                        Hypothesis.title == title,
+                    )).first()
+                    if exists:
+                        continue
+                    h = Hypothesis(
+                        project_id=state.project_id,
+                        endpoint_id=ep_id,
+                        title=title,
+                        category=category,
+                        rationale=f"[Impact: {impact.upper()}] {rationale}",
+                        status="hypothesis",
+                    )
+                    s.add(h)
+                    s.commit()
+                    s.refresh(h)
+                    created.append(h)
+                    await event_bus.publish(state.project_id, "hypothesis", {
+                        "id": h.id,
+                        "title": h.title,
+                        "category": h.category,
+                        "status": h.status,
+                        "source": f"llm-deep-pass-{idx + 1}",
+                    })
+
+        return created
+
     async def _synthesize_attack_chains(self, state: AgentRunState, provider: str) -> None:
-        """Analyze individual hypotheses together to identify multi-step attack chains."""
+        """Analyze individual hypotheses together to identify multi-step attack chains and elevate impact."""
         from backend.app.agent.llm import query_llm
 
         with get_db_session() as s:
@@ -221,66 +363,90 @@ class AgentOrchestrator:
             if len(all_hyps) < 2:
                 return
 
-            hyp_lines = [f"- #{h.id} [{h.category}] {h.title}" for h in all_hyps[:20]]
+            hyp_lines = [f"- #{h.id} [{h.category}] {h.title}: {(h.rationale or '')[:180]}" for h in all_hyps[:40]]
             cats = {h.category.lower() for h in all_hyps if h.category}
+            vectors = [h.title for h in all_hyps[:5]]
 
-            chain_title = ""
-            chain_rationale = ""
-            vectors = [h.title for h in all_hyps[:3]]
+            chains_to_create: list[dict[str, str]] = []
 
             if provider != "none":
                 sys_prompt = (
-                    "You are an application security architect performing multi-vector vulnerability chaining analysis "
-                    "for an authorized assessment. Given a list of individual hypotheses, identify the highest-impact "
-                    "multi-step attack chain (how 2+ weaknesses combine). Output 2-4 concise sentences explaining the chain, "
-                    "the entry vector, the pivot, and the resulting impact."
+                    "You are an application security architect performing multi-vector vulnerability chaining and impact-elevation analysis "
+                    "for an authorized assessment. DO NOT abbreviate or settle for low-impact findings. "
+                    "Combine 2+ individual hypotheses into concrete multi-step attack chains that elevate business impact to maximum severity "
+                    "(e.g., info disclosure + IDOR -> cross-tenant account/data takeover). "
+                    "Return ONLY a JSON array (2 to 4 chains) with keys: "
+                    "\"title\" (short chain name), \"entry_vector\", \"pivot\", \"max_impact\" (critical|high), \"rationale\" (full step-by-step architectural chain + safe verification plan)."
                 )
                 reply = await query_llm(
-                    f"Individual Hypotheses:\n" + "\n".join(hyp_lines),
+                    f"Individual Hypotheses ({len(all_hyps)}):\n" + "\n".join(hyp_lines),
                     system_prompt=sys_prompt,
                     project_id=state.project_id,
+                    max_tokens=2800,
                 )
-                if reply:
-                    chain_title = f"Chained Attack Path ({len(all_hyps)} vectors analyzed via {provider.upper()})"
-                    chain_rationale = reply
+                parsed = self._parse_json_list(reply or "")
+                for ch_item in parsed[:4]:
+                    t = str(ch_item.get("title", "")).strip()[:200]
+                    rat = str(ch_item.get("rationale", "")).strip()
+                    if t and rat:
+                        entry = str(ch_item.get("entry_vector", "")).strip()
+                        pivot = str(ch_item.get("pivot", "")).strip()
+                        imp = str(ch_item.get("max_impact", "high")).strip().upper()
+                        full_rat = f"[Elevated Impact: {imp}] Entry: {entry} -> Pivot: {pivot}. {rat}".strip()
+                        chains_to_create.append({
+                            "title": f"Chain ({provider.upper()}): {t}",
+                            "rationale": full_rat,
+                        })
+                if not chains_to_create and reply:
+                    chains_to_create.append({
+                        "title": f"Chained Attack Path ({len(all_hyps)} vectors via {provider.upper()})",
+                        "rationale": reply,
+                    })
 
-            if not chain_rationale:
+            if not chains_to_create:
                 # Deterministic architectural chaining heuristic
                 if any("idor" in c or "access" in c for c in cats) and any("auth" in c or "session" in c or "info" in c for c in cats):
-                    chain_title = "Chained Path: Auth/Info Exposure -> Cross-Tenant IDOR Escalation"
-                    chain_rationale = (
-                        "Combined weak session/information exposure with object-level authorization gaps across discovered routes. "
-                        "Verify sequentially using A/B differential replay to prove cross-tenant impact."
-                    )
+                    chains_to_create.append({
+                        "title": "Chained Path: Auth/Info Exposure -> Cross-Tenant IDOR Escalation",
+                        "rationale": (
+                            "Combined weak session/information exposure with object-level authorization gaps across discovered routes. "
+                            "Verify sequentially using A/B differential replay to prove cross-tenant impact."
+                        ),
+                    })
                 else:
-                    chain_title = f"Multi-Vector Chain across {len(cats)} Vulnerability Classes"
-                    chain_rationale = (
-                        f"Correlated {len(all_hyps)} hypotheses ({', '.join(sorted(cats)[:4])}). "
-                        "Prioritize testing shared authentication/session boundaries and parameter flows across these endpoints."
-                    )
+                    chains_to_create.append({
+                        "title": f"Multi-Vector Chain across {len(cats)} Vulnerability Classes",
+                        "rationale": (
+                            f"Correlated {len(all_hyps)} hypotheses ({', '.join(sorted(cats)[:6])}). "
+                            "Prioritize testing shared authentication/session boundaries and parameter flows across these endpoints."
+                        ),
+                    })
 
-            existing = s.exec(select(Hypothesis).where(
-                Hypothesis.project_id == state.project_id,
-                Hypothesis.title == chain_title,
-            )).first()
-            if not existing:
-                ch = Hypothesis(
-                    project_id=state.project_id,
-                    title=chain_title,
-                    category="Attack Chain",
-                    rationale=chain_rationale,
-                    status="hypothesis",
-                )
-                s.add(ch)
-                s.commit()
-                s.refresh(ch)
-                await event_bus.publish(state.project_id, "attack_chain", {
-                    "id": ch.id,
-                    "title": chain_title,
-                    "vectors": vectors,
-                    "rationale": chain_rationale,
-                })
-                await self._emit_thought(state, f"Synthesized multi-vector attack chain: {chain_title}")
+            for item in chains_to_create:
+                chain_title = item["title"]
+                chain_rationale = item["rationale"]
+                existing = s.exec(select(Hypothesis).where(
+                    Hypothesis.project_id == state.project_id,
+                    Hypothesis.title == chain_title,
+                )).first()
+                if not existing:
+                    ch = Hypothesis(
+                        project_id=state.project_id,
+                        title=chain_title,
+                        category="Attack Chain",
+                        rationale=chain_rationale,
+                        status="hypothesis",
+                    )
+                    s.add(ch)
+                    s.commit()
+                    s.refresh(ch)
+                    await event_bus.publish(state.project_id, "attack_chain", {
+                        "id": ch.id,
+                        "title": chain_title,
+                        "vectors": vectors,
+                        "rationale": chain_rationale,
+                    })
+                    await self._emit_thought(state, f"Synthesized impact-elevating attack chain: {chain_title}")
 
     async def _emit_thought(self, state: AgentRunState, thought: str) -> None:
         state.current_thought = thought
@@ -294,6 +460,258 @@ class AgentOrchestrator:
 
     async def _wait_if_paused(self, state: AgentRunState) -> None:
         await state.pause_event.wait()
+
+    @staticmethod
+    def _resolve_primary_target(project_id: int, allow_rules: list[ScopeRule]) -> str:
+        """Resolve a valid base URL from scope rules / non-wildcard DB assets (strips wildcard *)."""
+        with get_db_session() as s:
+            assets = s.exec(select(Asset).where(Asset.project_id == project_id)).all()
+            for a in assets:
+                host = (a.host or "").strip()
+                if host and "*" not in host:
+                    scheme = a.scheme or "https"
+                    port_part = f":{a.port}" if a.port and a.port not in (0, 80, 443) else ""
+                    return f"{scheme}://{host}{port_part}"
+
+        raw = allow_rules[0].pattern.strip()
+        if "://" not in raw:
+            raw = f"https://{raw}"
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lstrip("*.").lstrip("*")
+        scheme = parsed.scheme or "https"
+        if not host:
+            return re.sub(r"/\*+$", "", raw)
+        port_part = f":{parsed.port}" if parsed.port else ""
+        return f"{scheme}://{host}{port_part}"
+
+    @staticmethod
+    def _extract_severity(h: Hypothesis, vc: Optional[VulnClass]) -> str:
+        rat = (h.rationale or "").lower()
+        for sev in ("critical", "high", "medium", "low"):
+            if f"impact: {sev}" in rat or f"elevated impact: {sev}" in rat:
+                return sev
+        if vc and vc.risk_level in ("critical", "high", "medium", "low"):
+            return vc.risk_level
+        return "high" if (h.category or "").lower() == "attack chain" else "medium"
+
+    async def verify_hypothesis_with_agent(
+        self,
+        hypothesis_id: int,
+        auto_confirm: bool = True,
+        primary_target: str = "",
+    ) -> dict[str, Any]:
+        """Run scope-checked baseline vs differential verification on a hypothesis and update its status."""
+        from backend.app.agent.llm import get_configured_provider, query_llm
+        from backend.app.evidence.verification import verify_candidate
+
+        with get_db_session() as s:
+            h = s.get(Hypothesis, hypothesis_id)
+            if not h:
+                return {"error": "hypothesis not found"}
+            project_id = h.project_id
+            ep = s.get(Endpoint, h.endpoint_id) if h.endpoint_id else None
+            vc = s.get(VulnClass, h.vuln_class_id) if h.vuln_class_id else None
+            if not primary_target:
+                rules = s.exec(select(ScopeRule).where(
+                    ScopeRule.project_id == project_id,
+                    ScopeRule.enabled == True,
+                    ScopeRule.rule_type == "allow",
+                )).all()
+                if rules:
+                    primary_target = self._resolve_primary_target(project_id, rules)
+
+            target_path = (ep.raw_path_example or ep.path_template) if ep else "/"
+            if not primary_target:
+                h.status = "inconclusive"
+                h.updated_at = datetime.now(timezone.utc)
+                s.add(h)
+                s.commit()
+                return {"hypothesis_id": hypothesis_id, "verdict": "inconclusive", "status": h.status, "reason": "no-target-url"}
+
+            probe_url = f"{primary_target.rstrip('/')}{target_path}"
+            decision, rule = evaluate_scope(s, project_id, probe_url)
+            if decision != "allowed":
+                ev = Evidence(
+                    hypothesis_id=hypothesis_id,
+                    kind="agent-verification",
+                    artifact_ref=f"Probe skipped by scope engine ({rule}) for {probe_url}",
+                    supports=False,
+                    redaction_status="redacted",
+                )
+                h.status = "inconclusive"
+                h.updated_at = datetime.now(timezone.utc)
+                s.add(ev)
+                s.add(h)
+                s.commit()
+                return {"hypothesis_id": hypothesis_id, "verdict": "inconclusive", "status": h.status, "reason": f"scope-blocked:{rule}"}
+
+            h_title = h.title
+            h_cat = h.category or (vc.name if vc else "General")
+            h_rat = h.rationale or ""
+            severity = self._extract_severity(h, vc)
+
+        # Execute baseline vs differential candidate HTTP probes
+        baseline: dict[str, Any] = {}
+        candidate: dict[str, Any] = {}
+        extra: dict[str, Any] = {"reproduced": False}
+        probe_error = ""
+
+        try:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+                r1 = await client.get(probe_url)
+                baseline = {
+                    "status": r1.status_code,
+                    "headers": {k.lower(): v for k, v in r1.headers.items()},
+                    "body": (r1.text or "")[:1500],
+                }
+                # Differential probe tailored by vuln class (safe, non-destructive)
+                cat_l = h_cat.lower()
+                cand_headers = {}
+                cand_url = probe_url
+                if "cors" in cat_l:
+                    injected = "https://evil-verifier.example"
+                    cand_headers["Origin"] = injected
+                    extra["injected_origin"] = injected
+                elif "header" in cat_l or "tenant" in cat_l or "redirect" in cat_l:
+                    cand_headers["X-Tenant-ID"] = "other-tenant-probe"
+                    cand_headers["X-Forwarded-Host"] = "verifier.example"
+                elif "idor" in cat_l or "bola" in cat_l or "access" in cat_l:
+                    cand_headers["Authorization"] = ""
+                    extra["auth_relevant_diff"] = True
+                else:
+                    sep = "&" if "?" in probe_url else "?"
+                    cand_url = f"{probe_url}{sep}_aegis_probe=1"
+
+                r2 = await client.get(cand_url, headers=cand_headers)
+                candidate = {
+                    "status": r2.status_code,
+                    "headers": {k.lower(): v for k, v in r2.headers.items()},
+                    "body": (r2.text or "")[:1500],
+                }
+                # Reproduction check
+                r3 = await client.get(cand_url, headers=cand_headers)
+                extra["reproduced"] = (r3.status_code == r2.status_code)
+        except Exception as ex:
+            probe_error = f"{type(ex).__name__}: {ex}"
+
+        if probe_error or not baseline:
+            with get_db_session() as s:
+                h = s.get(Hypothesis, hypothesis_id)
+                if h:
+                    ev = Evidence(
+                        hypothesis_id=hypothesis_id,
+                        kind="agent-verification",
+                        artifact_ref=f"Verification probe unreachable ({probe_error or 'no-response'}) for {probe_url}",
+                        supports=False,
+                        redaction_status="redacted",
+                    )
+                    h.status = "inconclusive"
+                    h.updated_at = datetime.now(timezone.utc)
+                    s.add(ev)
+                    s.add(h)
+                    s.commit()
+                    return {"hypothesis_id": hypothesis_id, "verdict": "inconclusive", "status": h.status, "reason": probe_error or "unreachable"}
+
+        det = verify_candidate(h_cat, baseline, candidate, extra=extra, human_review=auto_confirm)
+        verdict = "inconclusive"
+        explanation = det.get("reason", "")
+
+        provider, _, _ = get_configured_provider(project_id=project_id)
+        if provider != "none":
+            sys_p = (
+                "You are an impartial security verification judge. Based ONLY on the observed HTTP baseline and candidate responses, "
+                "determine whether the hypothesis is actually CONFIRMED on the target, REJECTED (false positive / control holds), "
+                "or INCONCLUSIVE (needs authenticated session, OOB, or deeper manual test). "
+                "Never claim confirmed without concrete proof in the HTTP response. "
+                "Return ONLY JSON: {\"verdict\": \"confirmed|rejected|inconclusive\", \"reason\": \"...\"}"
+            )
+            user_p = (
+                f"Hypothesis: {h_title} [{h_cat}]\nRationale: {h_rat[:500]}\n"
+                f"Probe URL: {probe_url}\n"
+                f"Baseline: status={baseline.get('status')} headers={dict(list(baseline.get('headers', {}).items())[:8])} body={baseline.get('body', '')[:400]}\n"
+                f"Candidate: status={candidate.get('status')} headers={dict(list(candidate.get('headers', {}).items())[:8])} body={candidate.get('body', '')[:400]}\n"
+                f"Deterministic pipeline: {det}"
+            )
+            raw = await query_llm(user_p, system_prompt=sys_p, project_id=project_id, max_tokens=600)
+            if raw:
+                try:
+                    m = re.search(r"\{[\s\S]*\}", raw)
+                    if m:
+                        obj = json.loads(m.group(0))
+                        v = str(obj.get("verdict", "")).lower().strip()
+                        if v in ("confirmed", "rejected", "inconclusive"):
+                            verdict = v
+                            explanation = str(obj.get("reason", explanation)).strip()
+                except Exception:
+                    pass
+        else:
+            if det.get("verdict") == "finding-eligible":
+                verdict = "confirmed"
+            elif det.get("reason") == "no-baseline-difference" and baseline.get("status") in (403, 404, 405):
+                verdict = "rejected"
+            else:
+                verdict = "inconclusive"
+
+        # Map verdict to Hypothesis.status
+        if verdict == "confirmed":
+            new_status = "confirmed" if auto_confirm else "testing"
+            supports = True
+        elif verdict == "rejected":
+            new_status = "rejected"
+            supports = False
+        else:
+            new_status = "inconclusive"
+            supports = False
+
+        artifact_summary = (
+            f"[Agent Verification: {verdict.upper()}] {explanation}\n"
+            f"URL: {probe_url}\n"
+            f"Baseline HTTP {baseline.get('status')} | Candidate HTTP {candidate.get('status')}\n"
+            f"Snippet: {candidate.get('body', '')[:400]}"
+        )
+
+        with get_db_session() as s:
+            h = s.get(Hypothesis, hypothesis_id)
+            if not h:
+                return {"error": "hypothesis not found"}
+            h.status = new_status
+            h.updated_at = datetime.now(timezone.utc)
+            s.add(h)
+            ev = Evidence(
+                hypothesis_id=hypothesis_id,
+                kind="agent-verification",
+                artifact_ref=artifact_summary[:2000],
+                supports=supports,
+                redaction_status="redacted",
+            )
+            s.add(ev)
+            if new_status == "confirmed":
+                existing_f = s.exec(select(Finding).where(Finding.hypothesis_id == hypothesis_id)).first()
+                if not existing_f:
+                    s.add(Finding(
+                        hypothesis_id=hypothesis_id,
+                        severity=severity,
+                        impact=explanation[:500] or h_rat[:500],
+                        review_status="draft",
+                    ))
+            audit_log(
+                s,
+                project_id=project_id,
+                actor="agent_verifier",
+                action=f"hypothesis.auto_verify.{verdict}",
+                target=f"hypothesis:{hypothesis_id}",
+                result=new_status,
+                detail=explanation[:300],
+            )
+            s.commit()
+
+        await event_bus.publish(project_id, "hypothesis_verified", {
+            "hypothesis_id": hypothesis_id,
+            "verdict": verdict,
+            "status": new_status,
+            "reason": explanation,
+        })
+        return {"hypothesis_id": hypothesis_id, "verdict": verdict, "status": new_status, "reason": explanation}
 
     async def _run_loop(self, state: AgentRunState) -> None:
         try:
@@ -328,16 +746,21 @@ class AgentOrchestrator:
                 await event_bus.publish(state.project_id, "status_change", {"status": "completed"})
                 return
 
-            primary_target = allow_rules[0].pattern.replace("/*", "")
-            if not primary_target.startswith("http"):
-                primary_target = f"http://{primary_target}"
+            primary_target = self._resolve_primary_target(state.project_id, allow_rules)
 
-            await self._emit_thought(state, f"Primary target identified as {primary_target}. Verifying reachability and discovering endpoints...")
+            await self._emit_thought(state, f"Mode: {state.mode.upper()} | Primary target: {primary_target}. Verifying reachability and discovering endpoints...")
             await self._wait_if_paused(state)
 
-            # Probe candidate endpoints safely
+            # Probe candidate endpoints + already-mapped endpoints safely
             candidate_paths = [
                 "/",
+                "/robots.txt",
+                "/sitemap.xml",
+                "/.well-known/security.txt",
+                "/swagger.json",
+                "/openapi.json",
+                "/api-docs",
+                "/graphql",
                 "/rest/user/login",
                 "/rest/basket/1",
                 "/rest/products/search?q=apple",
@@ -346,8 +769,17 @@ class AgentOrchestrator:
                 "/api/Orders",
                 "/profile",
             ]
+            with get_db_session() as s:
+                assets = s.exec(select(Asset).where(Asset.project_id == state.project_id)).all()
+                aids = [a.id for a in assets]
+                known_eps = s.exec(select(Endpoint).where(Endpoint.asset_id.in_(aids))).all() if aids else []
+                for ke in known_eps[:30]:
+                    p_str = ke.raw_path_example or ke.path_template
+                    if p_str and p_str not in candidate_paths and "{" not in p_str:
+                        candidate_paths.append(p_str)
 
             discovered_count = 0
+            surface_observations: list[dict[str, Any]] = []
             async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
                 for path in candidate_paths:
                     await self._wait_if_paused(state)
@@ -369,6 +801,18 @@ class AgentOrchestrator:
                         t0 = datetime.now(timezone.utc)
                         resp = await client.get(target_url)
                         latency_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
+
+                        interesting_headers = {
+                            k: v for k, v in resp.headers.items()
+                            if k.lower() in ("server", "x-powered-by", "content-type", "access-control-allow-origin", "set-cookie", "location")
+                        }
+                        surface_observations.append({
+                            "method": "GET",
+                            "url": target_url,
+                            "status": resp.status_code,
+                            "headers": interesting_headers,
+                            "snippet": (resp.text or "")[:300],
+                        })
 
                         await event_bus.publish(state.project_id, "http_exchange", {
                             "method": "GET",
@@ -463,8 +907,8 @@ class AgentOrchestrator:
                 for ep in endpoints:
                     params = [p.name for p in s.exec(select(Parameter).where(Parameter.endpoint_id == ep.id)).all()]
                     ranked = match_effective(ep.method, ep.path_template, params, session=s)
-                    # Keep only classes in scope of this run, top-2 per endpoint to bound hypotheses.
-                    ranked = [(n, sc, rs) for n, sc, rs in ranked if n in by_name][:2]
+                    # Keep all classes in scope of this run, up to top-4 per endpoint for thorough coverage.
+                    ranked = [(n, sc, rs) for n, sc, rs in ranked if n in by_name][:4]
                     for vuln_name, sig_score, reason in ranked:
                         vc = by_name[vuln_name]
                         pb = resolve_playbook(vuln_name, session=s)
@@ -503,7 +947,15 @@ class AgentOrchestrator:
                                     "endpoint": f"{ep.method} {ep.path_template}",
                                 })
 
-            await self._emit_thought(state, f"Formulated {len(created_hyps)} targeted vulnerability hypotheses.")
+            await self._emit_thought(state, f"Formulated {len(created_hyps)} playbook hypotheses.")
+            await self._wait_if_paused(state)
+
+            # ------------------------------------------------------------------
+            # Phase 2.2: Deep Iterative LLM Discovery (Hidden & Complex Bugs)
+            # ------------------------------------------------------------------
+            deep_hyps = await self._deep_llm_discovery(state, provider, surface_observations)
+            if deep_hyps:
+                await self._emit_thought(state, f"Deep LLM analysis uncovered {len(deep_hyps)} additional complex bug hypotheses.")
             await self._wait_if_paused(state)
 
             # ------------------------------------------------------------------
@@ -525,21 +977,38 @@ class AgentOrchestrator:
                     Hypothesis.status == "hypothesis"
                 )).all()
 
-            for h in active_hyps[:3]:
+                # Rank hypotheses so Attack Chains and high-risk classes are evaluated first
+                ranked_hyps: list[tuple[float, Hypothesis]] = []
+                for h in active_hyps:
+                    vc = s.get(VulnClass, h.vuln_class_id) if h.vuln_class_id else None
+                    risk = vc.risk_level if vc else ("high" if h.category == "Attack Chain" else "medium")
+                    sc, _ = score_priority(
+                        relevance=1.0,
+                        evidence_gap=1.0,
+                        impact_potential=1.0 if (risk in ("high", "critical") or h.category == "Attack Chain") else 0.75,
+                    )
+                    ranked_hyps.append((sc, h))
+                ranked_hyps.sort(key=lambda item: item[0], reverse=True)
+                ordered_hyps = [h for _, h in ranked_hyps[: max(1, state.max_steps)]]
+
+            for idx, h in enumerate(ordered_hyps, start=1):
+                if state.status == "stopped":
+                    break
+                state.active_step = 3 + idx
                 await self._wait_if_paused(state)
                 with get_db_session() as s:
                     vc = s.get(VulnClass, h.vuln_class_id) if h.vuln_class_id else None
                     ep = s.get(Endpoint, h.endpoint_id) if h.endpoint_id else None
                     tier = vc.tier if vc else 2
-                    risk = vc.risk_level if vc else "medium"
+                    risk = vc.risk_level if vc else ("high" if h.category == "Attack Chain" else "medium")
 
                 score, explanation = score_priority(
-                    relevance=1.0, evidence_gap=1.0, impact_potential=1.0 if risk == "high" else 0.8
+                    relevance=1.0, evidence_gap=1.0, impact_potential=1.0 if risk in ("high", "critical") else 0.8
                 )
-                await self._emit_thought(state, f"Evaluating hypothesis #{h.id}: '{h.title}'. Priority score={score:.2f} ({explanation})")
+                await self._emit_thought(state, f"Evaluating hypothesis #{h.id} ({idx}/{len(ordered_hyps)}): '{h.title}'. Priority score={score:.2f} ({explanation})")
 
-                # If Tier B or Tier C, trigger human approval gate
-                if tier in (1, 2) and risk in ("medium", "high", "critical"):
+                # If Tier 1 or 2 in supervised mode, trigger human approval gate
+                if state.mode != "autonomous" and tier in (1, 2) and risk in ("medium", "high", "critical"):
                     approval_id = f"appr-{uuid.uuid4().hex[:6]}"
                     approval_data = {
                         "id": approval_id,
@@ -569,33 +1038,17 @@ class AgentOrchestrator:
                         continue
 
                 # --------------------------------------------------------------
-                # Phase 4: Execute Test & Collect Evidence
+                # Phase 4: Execute Scope-Checked Verification & Self-Verdict
                 # --------------------------------------------------------------
-                with get_db_session() as s:
-                    # Update status to testing
-                    h_db = s.get(Hypothesis, h.id)
-                    if h_db:
-                        h_db.status = "testing"
-                        s.add(h_db)
-                        s.commit()
-
-                    # Attach simulated or captured evidence
-                    evidence_text = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{{\"basketId\": 2, \"owner\": \"victim\", \"items\": [\"Juice\"]}}"
-                    ev = Evidence(
-                        hypothesis_id=h.id,
-                        kind="response",
-                        artifact_ref=evidence_text,
-                        supports=True,
-                        redaction_status="redacted"
-                    )
-                    s.add(ev)
-                    s.commit()
-                    s.refresh(ev)
-
-                await event_bus.publish(state.project_id, "log", {
-                    "level": "info",
-                    "msg": f"Attached verified evidence to hypothesis #{h.id}."
-                })
+                vres = await self.verify_hypothesis_with_agent(
+                    h.id,
+                    auto_confirm=(state.mode == "autonomous"),
+                    primary_target=primary_target,
+                )
+                await self._emit_thought(
+                    state,
+                    f"Verification complete for #{h.id}: verdict={vres.get('verdict', '?').upper()} -> status={vres.get('status', '?')} ({vres.get('reason', '')[:140]})",
+                )
 
             # ------------------------------------------------------------------
             # Phase 5: Synthesis & Wrap-up

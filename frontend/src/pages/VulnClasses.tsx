@@ -139,8 +139,7 @@ export function VulnClasses() {
 
   return (
     <section>
-      <p className="section-sub">12 classes, one evidence engine. Tier sets how far automation may go on its own. Click a row to view its hacker playbook — signals, scenarios, workflow, and false-positive checks. Edits apply instantly to matching, test-plans, and the agent.</p>
-      {error && <div className="alert error" role="alert">Error: {error}</div>}
+      {error && <div className="alert err" role="alert">Error: {error}</div>}
       {loading ? (
         <div aria-busy="true"><div className="skeleton" style={{ height: 180 }} /></div>
       ) : rows.length === 0 ? (
@@ -157,7 +156,7 @@ export function VulnClasses() {
                     <td><span className={`badge t${v.tier}`}>T{v.tier} · {["", "Deep", "Assisted", "Checklist"][v.tier]}</span></td>
                     <td><span className={`badge risk-${v.risk_level}`}>{v.risk_level}</span></td>
                     <td><code className="mono small">{v.max_auto_status}</code></td>
-                    <td>{v.has_playbook ? <span className="badge allowed">📖 {openId === v.id ? "hide" : "view"}</span> : <span className="muted small">—</span>}</td>
+                    <td>{v.has_playbook ? <span className="badge allowed">{openId === v.id ? "Hide" : "View"}</span> : <span className="muted small">—</span>}</td>
                   </tr>
                   {openId === v.id && (
                     <tr>
@@ -171,15 +170,15 @@ export function VulnClasses() {
                         ) : !editing ? (
                           <div style={{ padding: "4px 8px" }}>
                             <div className="row" style={{ justifyContent: "space-between", alignItems: "center", margin: "0 0 6px" }}>
-                              <p style={{ margin: 0 }}><strong>🎯 {playbook.summary}</strong></p>
+                              <p style={{ margin: 0 }}><strong>{playbook.summary}</strong></p>
                               <span className="row" style={{ margin: 0, gap: 8 }}>
                                 {playbook.family && <span className="badge t1">{playbook.family}</span>}
-                                {playbook.customized && <span className="badge allowed">✏️ customized</span>}
-                                <button type="button" className="small" onClick={startEdit}>✏️ Edit playbook</button>
+                                {playbook.customized && <span className="badge allowed">Customized</span>}
+                                <button type="button" className="small" onClick={startEdit}>Edit playbook</button>
                               </span>
                             </div>
                             {playbook.trigger && (
-                              <div className="alert ok small" style={{ marginBottom: 8 }}>⚡ Trigger: {playbook.trigger}</div>
+                              <div className="alert ok small" style={{ marginBottom: 8 }}>Trigger: {playbook.trigger}</div>
                             )}
                             {saveMsg && <div className="small muted" style={{ marginBottom: 8 }}>{saveMsg}</div>}
                             <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 12 }}>
@@ -192,7 +191,7 @@ export function VulnClasses() {
                                       {(sc.steps || []).map((st: string, i: number) => <li key={i}>{st}</li>)}
                                     </ol>
                                     <div className="mono small muted">payload: {sc.payload_family}</div>
-                                    <div className="small muted">🛡 {sc.safety}</div>
+                                    <div className="small muted">{sc.safety}</div>
                                   </div>
                                 ))}
                                 <strong className="small">Workflow</strong>
@@ -211,10 +210,10 @@ export function VulnClasses() {
                                 <ul className="small" style={{ paddingLeft: 18 }}>
                                   {(playbook.fp_checks || []).map((f: string, i: number) => <li key={i}>{f}</li>)}
                                 </ul>
-                                <div className="alert ok small" style={{ marginTop: 8 }}>🔒 {playbook.approval}</div>
+                                <div className="alert ok small" style={{ marginTop: 8 }}>{playbook.approval}</div>
                                 {(playbook.references || []).length > 0 && (
                                   <div style={{ marginTop: 8 }}>
-                                    <strong className="small">📚 Open-source references {playbook.wstg_id && <span className="mono muted">({playbook.wstg_id})</span>}</strong>
+                                    <strong className="small">References {playbook.wstg_id && <span className="mono muted">({playbook.wstg_id})</span>}</strong>
                                     <ul className="small" style={{ paddingLeft: 18, margin: "4px 0" }}>
                                       {(playbook.references || []).map((r: any, i: number) => (
                                         <li key={i}><a href={r.url} target="_blank" rel="noreferrer">{r.label}</a></li>
@@ -224,7 +223,7 @@ export function VulnClasses() {
                                 )}
                                 {(playbook.suggested_next || []).length > 0 && (
                                   <div style={{ marginTop: 8 }}>
-                                    <strong className="small">➡️ Read next</strong>
+                                    <strong className="small">Read next</strong>
                                     <div className="row" style={{ gap: 6, marginTop: 4, flexWrap: "wrap" }}>
                                       {(playbook.suggested_next || []).map((s: any, i: number) => (
                                         <button key={i} type="button" className="chip small" title={`${s.relation}: ${s.reason}`}
@@ -241,12 +240,12 @@ export function VulnClasses() {
                         ) : (
                           <div style={{ padding: "4px 8px" }}>
                             <div className="row" style={{ justifyContent: "space-between", alignItems: "center", margin: "0 0 8px" }}>
-                              <strong>✏️ Editing {playbook.vuln_class}</strong>
+                              <strong>Editing {playbook.vuln_class}</strong>
                               <span className="row" style={{ margin: 0, gap: 8 }}>
                                 <button type="button" className="small ghost" onClick={() => { setEditing(false); setDraft(null); }} disabled={saveBusy}>Cancel</button>
-                                {playbook.customized && <button type="button" className="small danger" onClick={handleReset} disabled={saveBusy}>↩ Reset to default</button>}
-                                <button type="button" className="small" onClick={handleSave} disabled={saveBusy} style={{ background: "var(--green)", color: "#000", fontWeight: 700 }}>
-                                  {saveBusy ? "Saving…" : "💾 Save playbook"}
+                                {playbook.customized && <button type="button" className="small danger" onClick={handleReset} disabled={saveBusy}>Reset to default</button>}
+                                <button type="button" className="small emerald" onClick={handleSave} disabled={saveBusy}>
+                                  {saveBusy ? "Saving…" : "Save playbook"}
                                 </button>
                               </span>
                             </div>

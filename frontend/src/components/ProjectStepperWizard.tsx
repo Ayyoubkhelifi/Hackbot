@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
+import { PageHeader } from "./PageHeader";
 
 function allowPatternFor(target: string): string {
   try {
@@ -38,9 +39,9 @@ export function ProjectStepperWizard({
 }) {
   const [currentStep, setCurrentStep] = useState<number>(1);
 
-  // Step 1: Target & Scope (Most Critical)
-  const [target, setTarget] = useState("http://localhost:3000");
-  const [name, setName] = useState("juice-shop-hunt");
+  // Step 1: Target & Scope
+  const [target, setTarget] = useState("");
+  const [name, setName] = useState("");
   const [oos, setOos] = useState("*/logout\n*/delete-account");
 
   // Step 2: Vulnerability Focus
@@ -71,7 +72,7 @@ export function ProjectStepperWizard({
 
   const handleTargetChange = (val: string) => {
     setTarget(val);
-    setName(autoName(val));
+    setName(val.trim() ? autoName(val) : "");
   };
 
   const toggleVuln = (id: number) => {
@@ -94,6 +95,11 @@ export function ProjectStepperWizard({
 
   const handleFinish = async (autoLaunch: boolean) => {
     if (submittingRef.current) return;
+    if (!target.trim()) {
+      setError("A target URL or hostname is required before creating a project.");
+      setCurrentStep(1);
+      return;
+    }
     submittingRef.current = true;
     try {
       setError("");
@@ -140,38 +146,37 @@ export function ProjectStepperWizard({
   };
 
   return (
-    <div style={{ maxWidth: 880, margin: "0 auto", padding: "20px 16px" }}>
-      {/* Top Header */}
-      <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-        <div className="row" style={{ gap: 10, alignItems: "center", margin: 0 }}>
-          <button type="button" className="ghost" onClick={onCancel} style={{ padding: "6px 12px" }}>
-            ✕ Cancel
+    <div className="stack">
+      <PageHeader
+        eyebrow="New project"
+        title="Create a project"
+        subtitle="Set the target and scope first, then choose bug focus, tools, and the reasoning engine."
+        actions={
+          <button type="button" className="ghost" onClick={onCancel}>
+            Cancel
           </button>
-          <h2 style={{ margin: 0 }}>Configure New Hunt Project</h2>
-        </div>
-        <span className="muted small">Ordered from most critical to optional</span>
-      </div>
+        }
+      />
 
-      {error && <div className="alert error" style={{ marginBottom: 14 }}>{error}</div>}
+      {error && <div className="alert err">{error}</div>}
 
       {/* Stepper Navigation Indicator */}
       <div className="card" style={{ padding: "10px 14px", marginBottom: 18, background: "var(--panel-2)" }}>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, textAlign: "center" }}>
+        <div className="stepper-nav">
           {[
-            { step: 1, title: "1. Target & Scope", sub: "Most Critical" },
-            { step: 2, title: "2. Bug Focus", sub: "Priority Classes" },
-            { step: 3, title: "3. Tools & Rate", sub: "Execution Adapters" },
-            { step: 4, title: "4. AI Model", sub: "Reasoning Engine" },
+            { step: 1, title: "1. Target & scope" },
+            { step: 2, title: "2. Bug focus" },
+            { step: 3, title: "3. Tools" },
+            { step: 4, title: "4. AI model" },
           ].map((s) => (
             <button
               key={s.step}
               type="button"
               className={`chip${currentStep === s.step ? " active" : ""}`}
               onClick={() => setCurrentStep(s.step)}
-              style={{ padding: "8px 4px", width: "100%", borderRadius: 6 }}
+              style={{ padding: "8px 6px", width: "100%", borderRadius: 6 }}
             >
-              <div style={{ fontWeight: 600, fontSize: 12 }}>{s.title}</div>
-              <div className="muted" style={{ fontSize: 10 }}>{s.sub}</div>
+              <span style={{ fontWeight: 600, fontSize: 12 }}>{s.title}</span>
             </button>
           ))}
         </div>
@@ -180,12 +185,9 @@ export function ProjectStepperWizard({
       {/* STEP 1: Target & Scope (Most Critical) */}
       {currentStep === 1 && (
         <div className="card">
-          <div className="row" style={{ gap: 8, alignItems: "center", margin: "0 0 4px" }}>
-            <span style={{ fontSize: 18 }}>🎯</span>
-            <h3 style={{ margin: 0 }}>Step 1: Target URL &amp; Scope Boundary Contract</h3>
-          </div>
+          <h3 style={{ margin: "0 0 12px" }}>Step 1 · Target and scope</h3>
           <p className="section-sub" style={{ margin: "0 0 16px" }}>
-            <strong>Why this is #1:</strong> The scope boundary is authoritative. Any request outside this contract will be blocked in the backend.
+            The scope boundary is authoritative. Requests outside it are blocked by the backend.
           </p>
 
           <div>
@@ -195,7 +197,7 @@ export function ProjectStepperWizard({
               style={{ width: "100%", marginTop: 4, marginBottom: 12 }}
               value={target}
               onChange={(e) => handleTargetChange(e.target.value)}
-              placeholder="http://localhost:3000"
+              placeholder="https://target.com"
             />
           </div>
 
@@ -206,14 +208,16 @@ export function ProjectStepperWizard({
               style={{ width: "100%", marginTop: 4, marginBottom: 12 }}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="juice-shop-hunt"
+              placeholder="Auto-generated from the target host"
             />
           </div>
 
-          <div className="alert ok" style={{ marginBottom: 16 }}>
-            <strong>Auto-Allowed Scope Pattern:</strong> <code>{allowPatternFor(target)}</code>
-            <div className="small muted" style={{ marginTop: 2 }}>Only URLs matching this origin will be allowed by the replayer.</div>
-          </div>
+          {target.trim() && (
+            <div className="alert ok" style={{ marginBottom: 16 }}>
+              <strong>Auto-Allowed Scope Pattern:</strong> <code>{allowPatternFor(target)}</code>
+              <div className="small muted" style={{ marginTop: 2 }}>Only URLs matching this origin will be allowed by the replayer.</div>
+            </div>
+          )}
 
           <div>
             <label className="muted small" style={{ fontWeight: 600 }}>Strict Out-of-Scope Exclusions (One per line):</label>
@@ -237,7 +241,12 @@ export function ProjectStepperWizard({
           </div>
 
           <div className="row" style={{ justifyContent: "flex-end", marginTop: 20 }}>
-            <button type="button" onClick={() => setCurrentStep(2)} style={{ padding: "8px 20px" }}>
+            <button
+              type="button"
+              onClick={() => setCurrentStep(2)}
+              disabled={!target.trim()}
+              style={{ padding: "8px 20px" }}
+            >
               Next: Vulnerability Focus →
             </button>
           </div>
@@ -247,12 +256,9 @@ export function ProjectStepperWizard({
       {/* STEP 2: Vulnerability Focus Matrix */}
       {currentStep === 2 && (
         <div className="card">
-          <div className="row" style={{ gap: 8, alignItems: "center", margin: "0 0 4px" }}>
-            <span style={{ fontSize: 18 }}>🔍</span>
-            <h3 style={{ margin: 0 }}>Step 2: Vulnerability Focus Matrix</h3>
-          </div>
+          <h3 style={{ margin: "0 0 12px" }}>Step 2 · Bug focus</h3>
           <p className="section-sub" style={{ margin: "0 0 16px" }}>
-            <strong>Why this matters:</strong> Tells the agent which vulnerability classes to hunt for first. Tier 1 requires deterministic A/B differential proof.
+            Choose which vulnerability classes the agent should hunt first. Tier 1 requires A/B differential proof.
           </p>
 
           <div className="row" style={{ gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
@@ -290,12 +296,9 @@ export function ProjectStepperWizard({
       {/* STEP 3: Tools & Rate Limits */}
       {currentStep === 3 && (
         <div className="card">
-          <div className="row" style={{ gap: 8, alignItems: "center", margin: "0 0 4px" }}>
-            <span style={{ fontSize: 18 }}>⚡</span>
-            <h3 style={{ margin: 0 }}>Step 3: Security Tools &amp; Replayer Settings</h3>
-          </div>
+          <h3 style={{ margin: "0 0 12px" }}>Step 3 · Tools</h3>
           <p className="section-sub" style={{ margin: "0 0 16px" }}>
-            Select which active security engines and tool bridges should be enabled for this mission.
+            Enable the security engines and tool bridges for this project.
           </p>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 16 }}>
@@ -342,12 +345,9 @@ export function ProjectStepperWizard({
       {/* STEP 4: AI Model & Launch */}
       {currentStep === 4 && (
         <div className="card">
-          <div className="row" style={{ gap: 8, alignItems: "center", margin: "0 0 4px" }}>
-            <span style={{ fontSize: 18 }}>🤖</span>
-            <h3 style={{ margin: 0 }}>Step 4: AI Reasoning Engine</h3>
-          </div>
+          <h3 style={{ margin: "0 0 12px" }}>Step 4 · Reasoning engine</h3>
           <p className="section-sub" style={{ margin: "0 0 16px" }}>
-            Confirm which model will generate hypotheses and analyze HTTP responses for this project.
+            Choose the model that will generate hypotheses and analyze responses.
           </p>
 
           <div style={{ background: "var(--panel-2)", border: "1px solid var(--border)", borderRadius: 8, padding: 14, marginBottom: 20 }}>
@@ -377,27 +377,11 @@ export function ProjectStepperWizard({
               ← Back to Tools
             </button>
             <div className="row" style={{ gap: 10 }}>
-              <button
-                type="button"
-                className="ghost"
-                onClick={() => handleFinish(false)}
-                disabled={busy}
-              >
-                Save Scope Only →
+              <button type="button" className="ghost" onClick={() => handleFinish(false)} disabled={busy}>
+                Save scope only
               </button>
-              <button
-                type="button"
-                onClick={() => handleFinish(true)}
-                disabled={busy}
-                style={{
-                  background: "var(--accent)",
-                  color: "#000",
-                  fontWeight: 700,
-                  padding: "10px 24px",
-                  fontSize: 14,
-                }}
-              >
-                {busy ? "Launching…" : "🚀 Launch Agent Mission"}
+              <button type="button" onClick={() => handleFinish(true)} disabled={busy}>
+                {busy ? "Launching…" : "Create and launch"}
               </button>
             </div>
           </div>

@@ -9,10 +9,55 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
+
+_INVALID_DIR = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def normalize_domain(value: str) -> str:
+    """Return a bare, unencoded host[:port] from user input.
+
+    Handles fully-qualified URLs, wildcard prefixes (`*.example.com`), URL
+    encoding (`%2Aexample.com`) and trailing dots. Ports are preserved because
+    lab targets (e.g. localhost:3000) need them for scope checks and probing.
+    """
+    s = unquote((value or "").strip())
+    if not s:
+        return ""
+    if "://" in s:
+        s = urlparse(s).netloc or s
+    else:
+        s = s.split("/")[0].split("?")[0].split("#")[0]
+    s = s.strip().lower().rstrip(".")
+    return s.lstrip("*.")
+
+
+def safe_dirname(domain: str) -> str:
+    """Filesystem-safe directory name for an artifact tree (Windows has no `:`)."""
+    clean = _INVALID_DIR.sub("_", normalize_domain(domain)).strip("._-")
+    return clean or "target"
+
+
+_DOMAIN_RE = re.compile(r"^[a-z0-9._-]+(?::\d{1,5})?$")
+
+
+def valid_domain(value: str) -> bool:
+    """True for a bare hostname / IP / host:port after normalization."""
+    d = normalize_domain(value)
+    if not d or not _DOMAIN_RE.fullmatch(d):
+        return False
+    if d.startswith((".", "-", "_")) or d.endswith((".", "-", "_")):
+        return False
+    if ":" in d:
+        port = d.rsplit(":", 1)[1]
+        if not port.isdigit() or not (0 < int(port) <= 65535):
+            return False
+    return True
 
 
 def os_kind() -> str:
@@ -126,16 +171,17 @@ def availability() -> dict[str, Any]:
             "kind": meta["kind"],
             "fallback": meta["fallback"],
         }
+    # Check the template directory on disk instead of `nuclei -template-list`:
+    # the CLI may run a slow update check / download just to list templates.
     nuclei_templates = False
     if tools["nuclei"]["available"]:
-        try:
-            out = subprocess.run(
-                [tools["nuclei"]["path"], "-template-list"], capture_output=True,
-                text=True, timeout=30,
-            )
-            nuclei_templates = out.returncode == 0
-        except Exception:
-            nuclei_templates = False
+        candidates = [
+            Path(os.environ.get("NUCLEI_TEMPLATES", "")) if os.environ.get("NUCLEI_TEMPLATES") else None,
+            Path.home() / "nuclei-templates",
+        ]
+        nuclei_templates = any(
+            c and c.is_dir() and (c / "http").is_dir() for c in candidates
+        )
     return {
         "os": os_kind(),
         "python": platform.python_version(),
@@ -158,11 +204,91 @@ def install_hint(name: str) -> str:
     return f"go install {meta.get('go_pkg', name)}  (see install_recon_tools.sh / python -m backend.app.recon.install)"
 
 
+_BUNDLED_WORDLIST = Path(__file__).resolve().parent / "wordlists" / "common-mini.txt"
+
+_FALLBACK_WORDS = """admin
+administrator
+api
+api/v1
+api/v2
+app
+assets
+auth
+backup
+backups
+bin
+cgi-bin
+config
+config.json
+dashboard
+data
+db
+debug
+dev
+docs
+download
+env
+files
+graphql
+health
+healthz
+home
+images
+img
+internal
+js
+login
+logout
+metrics
+old
+panel
+phpinfo
+private
+profile
+public
+register
+robots.txt
+sitemap.xml
+static
+status
+swagger
+swagger.json
+swagger-ui
+temp
+test
+tests
+tmp
+uploads
+user
+users
+v1
+v2
+wp-admin
+wp-content
+wp-login.php
+"""
+
+
+def _bundled_wordlist() -> Path:
+    """Bundled mini wordlist that ships with the package (self-healing).
+
+    Written on first use so a fresh checkout always has a working ffuf stage,
+    even when SecLists is not installed and `artifacts/` is gitignored.
+    """
+    if not _BUNDLED_WORDLIST.is_file():
+        try:
+            _BUNDLED_WORDLIST.parent.mkdir(parents=True, exist_ok=True)
+            _BUNDLED_WORDLIST.write_text(_FALLBACK_WORDS, encoding="utf-8")
+        except OSError:
+            pass
+    return _BUNDLED_WORDLIST
+
+
 def resolve_wordlist(explicit: str = "") -> tuple[str, str]:
     """Return (path, label) for ffuf. Order: explicit > seclists > bundled mini.
 
-    The bundled mini list (artifacts/wordlists/common-mini.txt) ships with the
-    repo so Windows/macOS users without SecLists still get a working ffuf stage.
+    The bundled mini list ships inside the Python package so Windows/macOS
+    users without SecLists still get a working ffuf stage.
     """
     if explicit and Path(explicit).is_file():
         return explicit, "explicit"
@@ -174,7 +300,10 @@ def resolve_wordlist(explicit: str = "") -> tuple[str, str]:
     for c in candidates:
         if c.is_file():
             return str(c), "seclists"
-    bundled = Path(__file__).resolve().parents[3] / "artifacts" / "wordlists" / "common-mini.txt"
+    bundled = _bundled_wordlist()
     if bundled.is_file():
         return str(bundled), "bundled-mini"
+    legacy = Path(__file__).resolve().parents[3] / "artifacts" / "wordlists" / "common-mini.txt"
+    if legacy.is_file():
+        return str(legacy), "bundled-mini"
     return "", "missing"

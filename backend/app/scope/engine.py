@@ -63,6 +63,8 @@ def _wildcard_host_ok(pattern_host: str, host: str) -> bool:
     base = ph[2:]
     if not base or h == base:
         return False
+    if "*" in base or "?" in base:
+        return fnmatch.fnmatch(h, f"*.{base}")
     return h.endswith("." + base)
 
 

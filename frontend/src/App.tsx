@@ -1,27 +1,35 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   Crosshair,
   Terminal,
   Radar,
   ShieldAlert,
-  FileSpreadsheet,
+  Globe2,
+  FileText,
+  ShieldCheck,
+  Settings2,
   BookOpen,
-  Settings,
   LayoutGrid,
-  ChevronLeft,
-  Search,
-  Command,
+  SlidersHorizontal,
 } from "lucide-react";
 import "./styles.css";
 import { api } from "./api/client";
 import { ProjectsPortal } from "./pages/ProjectsPortal";
 import { ProjectStepperWizard } from "./components/ProjectStepperWizard";
+import { PageHeader } from "./components/PageHeader";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { GlobalSettings } from "./pages/GlobalSettings";
 import { VulnClasses } from "./pages/VulnClasses";
 import { LiveAgentRoom } from "./pages/LiveAgentRoom";
 import { FindingsWorkspace } from "./pages/FindingsWorkspace";
 import { SurfaceAndTools } from "./pages/SurfaceAndTools";
-import { ProjectAdmin } from "./pages/ProjectAdmin";
+import { ReportsPage } from "./pages/ReportsPage";
+import { ScopePage } from "./pages/ScopePage";
+import { ProjectSettings } from "./components/ProjectSettings";
+import { ReconPanel } from "./components/ReconPanel";
+
+type View = "portal" | "wizard" | "settings" | "playbooks" | "project";
+type ProjectTab = "ops" | "recon" | "surface" | "findings" | "reports" | "scope" | "settings";
 
 export function PidPicker({
   pid,
@@ -36,10 +44,9 @@ export function PidPicker({
     return (
       <select
         aria-label="active project"
-        className="mono"
         value={pid}
         onChange={(e) => setPid(Number(e.target.value))}
-        style={{ padding: "4px 10px", fontSize: 12, background: "var(--bg-elevated)" }}
+        style={{ minWidth: 160 }}
       >
         {projects.map((p) => (
           <option key={p.id} value={p.id}>
@@ -56,36 +63,48 @@ export function PidPicker({
       className="mono"
       value={pid}
       onChange={(e) => setPid(Number(e.target.value))}
-      style={{ width: 72, padding: "4px 8px" }}
+      style={{ width: 88 }}
     />
   );
 }
 
+function SidebarLink({
+  icon,
+  label,
+  active,
+  count,
+  onClick,
+}: {
+  icon: ReactNode;
+  label: string;
+  active?: boolean;
+  count?: number;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`sidebar-link${active ? " active" : ""}`}
+      onClick={onClick}
+      title={label}
+    >
+      {icon}
+      <span>{label}</span>
+      {count != null && count > 0 && <span className="sidebar-count">{count}</span>}
+    </button>
+  );
+}
+
 export default function App() {
-  const [view, setView] = useState<"portal" | "wizard" | "settings" | "playbooks" | "project">("portal");
-  const [projectTab, setProjectTab] = useState<"live" | "surface" | "findings" | "admin">("live");
+  const [view, setView] = useState<View>("portal");
+  const [projectTab, setProjectTab] = useState<ProjectTab>("ops");
 
   const [pid, setPid] = useState<number>(1);
   const [projectsList, setProjectsList] = useState<{ id: number; name: string }[]>([]);
   const [currentProjectName, setCurrentProjectName] = useState<string>("");
   const [confirmedFindingsCount, setConfirmedFindingsCount] = useState<number>(0);
+  const [surfaceRunId, setSurfaceRunId] = useState<string | undefined>(undefined);
   const [health, setHealth] = useState<"checking" | "ok" | "down">("checking");
-  const [cmdOpen, setCmdOpen] = useState(false);
-  const [cmdQuery, setCmdQuery] = useState("");
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setCmdOpen((o) => !o);
-        setCmdQuery("");
-      } else if (e.key === "Escape") {
-        setCmdOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
 
   const refreshProjects = async () => {
     try {
@@ -115,342 +134,263 @@ export default function App() {
     }
   }, [pid, view]);
 
-  const handleOpenProject = (id: number) => {
+  const openPortal = () => {
+    setView("portal");
+    refreshProjects();
+  };
+
+  const openProject = (id: number) => {
     setPid(id);
+    setSurfaceRunId(undefined);
     const proj = projectsList.find((p) => p.id === id);
     if (proj) setCurrentProjectName(proj.name);
-    setProjectTab("live");
+    setProjectTab("ops");
     setView("project");
   };
 
+  const openTab = (tab: ProjectTab) => {
+    setProjectTab(tab);
+    setView("project");
+  };
+
+  const isGlobalView = view !== "project";
+
   return (
     <div className="cockpit-shell">
-      {/* TOP COMMAND BAR */}
-      <header className="cmd-topbar">
-        <div className="row" style={{ gap: 14 }}>
-          <div
-            className="brand-lockup"
-            onClick={() => {
-              setView("portal");
-              refreshProjects();
-            }}
-          >
-            <div className="brand-emblem">
-              <Crosshair size={16} strokeWidth={2.2} />
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.15 }}>
-              <span className="brand-title">HACKBOT</span>
-              <span className="brand-sub">Offensive Security Cockpit</span>
-            </div>
+      <header className="app-topbar">
+        <div className="brand-lockup" onClick={openPortal}>
+          <div className="brand-emblem">
+            <Crosshair size={16} strokeWidth={2.2} />
           </div>
+          <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.15 }}>
+            <span className="brand-title">HACKBOT</span>
+            <span className="brand-sub">Offensive Security Cockpit</span>
+          </div>
+        </div>
 
-          {view === "project" && (
-            <>
-              <div style={{ width: 1, height: 22, background: "var(--border)" }} />
-              <div className="row" style={{ gap: 8 }}>
-                <span className="tac-label">Target:</span>
-                <PidPicker
-                  pid={pid}
-                  setPid={(newPid) => {
-                    setPid(newPid);
-                    const p = projectsList.find((x) => x.id === newPid);
+        {view === "project" && (
+          <>
+            <div style={{ width: 1, height: 22, background: "var(--border)" }} />
+            <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
+              <span className="tac-label">Project</span>
+              {projectsList.length > 0 ? (
+                <select
+                  aria-label="active project"
+                  value={pid}
+                  onChange={(e) => {
+                    const id = Number(e.target.value);
+                    setPid(id);
+                    setSurfaceRunId(undefined);
+                    const p = projectsList.find((x) => x.id === id);
                     if (p) setCurrentProjectName(p.name);
                   }}
-                  projects={projectsList}
+                  style={{ minWidth: 180 }}
+                >
+                  {projectsList.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      #{p.id} {p.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="mono small">#{pid}</span>
+              )}
+            </div>
+          </>
+        )}
+
+        <div className="spacer" />
+
+        <span className={`health ${health === "checking" ? "" : health}`} role="status">
+          <span className="dot" />
+          {health === "checking" ? "SYNC…" : health === "ok" ? "ONLINE" : "OFFLINE"}
+        </span>
+      </header>
+
+      <div className="app-body">
+        <aside className="sidebar" aria-label="Main navigation">
+          {isGlobalView ? (
+            <div className="sidebar-section">
+              <div className="sidebar-heading">Global</div>
+              <SidebarLink
+                icon={<LayoutGrid size={16} />}
+                label="Projects"
+                active={view === "portal" || view === "wizard"}
+                onClick={openPortal}
+              />
+              <SidebarLink
+                icon={<BookOpen size={16} />}
+                label="Playbooks"
+                active={view === "playbooks"}
+                onClick={() => setView("playbooks")}
+              />
+              <SidebarLink
+                icon={<SlidersHorizontal size={16} />}
+                label="Global settings"
+                active={view === "settings"}
+                onClick={() => setView("settings")}
+              />
+            </div>
+          ) : (
+            <>
+              <div className="sidebar-section">
+                <div className="sidebar-heading">Workspace</div>
+                <SidebarLink
+                  icon={<Terminal size={16} />}
+                  label="Operations"
+                  active={projectTab === "ops"}
+                  onClick={() => setProjectTab("ops")}
                 />
-                {currentProjectName && (
-                  <span className="badge cyan" style={{ display: "none" }}>
-                    {currentProjectName}
-                  </span>
-                )}
+                <SidebarLink
+                  icon={<Radar size={16} />}
+                  label="Recon"
+                  active={projectTab === "recon"}
+                  onClick={() => setProjectTab("recon")}
+                />
+                <SidebarLink
+                  icon={<Globe2 size={16} />}
+                  label="Surface"
+                  active={projectTab === "surface"}
+                  onClick={() => setProjectTab("surface")}
+                />
+                <SidebarLink
+                  icon={<ShieldAlert size={16} />}
+                  label="Findings"
+                  active={projectTab === "findings"}
+                  count={confirmedFindingsCount}
+                  onClick={() => setProjectTab("findings")}
+                />
+              </div>
+
+              <div className="sidebar-section">
+                <div className="sidebar-heading">Output</div>
+                <SidebarLink
+                  icon={<FileText size={16} />}
+                  label="Reports"
+                  active={projectTab === "reports"}
+                  onClick={() => setProjectTab("reports")}
+                />
+              </div>
+
+              <div className="sidebar-section">
+                <div className="sidebar-heading">Setup</div>
+                <SidebarLink
+                  icon={<ShieldCheck size={16} />}
+                  label="Scope"
+                  active={projectTab === "scope"}
+                  onClick={() => setProjectTab("scope")}
+                />
+                <SidebarLink
+                  icon={<Settings2 size={16} />}
+                  label="Project settings"
+                  active={projectTab === "settings"}
+                  onClick={() => setProjectTab("settings")}
+                />
+              </div>
+
+              <div className="sidebar-section grow">
+                <div className="sidebar-heading">Global</div>
+                <SidebarLink
+                  icon={<LayoutGrid size={16} />}
+                  label="All projects"
+                  onClick={openPortal}
+                />
+                <SidebarLink
+                  icon={<BookOpen size={16} />}
+                  label="Playbooks"
+                  onClick={() => setView("playbooks")}
+                />
+                <SidebarLink
+                  icon={<SlidersHorizontal size={16} />}
+                  label="Global settings"
+                  onClick={() => setView("settings")}
+                />
               </div>
             </>
           )}
-        </div>
+        </aside>
 
-        <div className="row" style={{ gap: 8 }}>
-          <button
-            type="button"
-            className="ghost small mono"
-            onClick={() => {
-              setCmdOpen(true);
-              setCmdQuery("");
-            }}
-            title="Open Command Palette (Ctrl+K)"
-            style={{ gap: 6, color: "var(--muted)" }}
-          >
-            <Command size={12} /> Ctrl+K
-          </button>
-
-          {view !== "portal" && (
-            <button
-              type="button"
-              className="ghost small"
-              onClick={() => {
-                setView("portal");
-                refreshProjects();
-              }}
-            >
-              <ChevronLeft size={13} /> All Targets
-            </button>
-          )}
-
-          {view === "portal" && (
-            <>
-              <button type="button" className="ghost small" onClick={() => setView("playbooks")}>
-                <BookOpen size={13} /> Playbooks
-              </button>
-              <button type="button" className="ghost small" onClick={() => setView("settings")}>
-                <Settings size={13} /> Config
-              </button>
-            </>
-          )}
-
-          <span className={`health ${health === "checking" ? "" : health}`} role="status">
-            <span className="dot" />
-            {health === "checking" ? "SYNC…" : health === "ok" ? "ONLINE" : "OFFLINE"}
-          </span>
-        </div>
-      </header>
-
-      {/* BODY */}
-      <div className="cockpit-body">
-        {/* LEFT ACTIVITY RAIL (Active Target Mode) */}
-        {view === "project" && (
-          <aside className="activity-rail" aria-label="Workspace navigation">
-            <button
-              type="button"
-              className={`rail-btn${projectTab === "live" ? " active" : ""}`}
-              onClick={() => setProjectTab("live")}
-              title="Command & Chat Cockpit"
-            >
-              <Terminal size={17} strokeWidth={1.75} />
-              <span>Ops</span>
-            </button>
-
-            <button
-              type="button"
-              className={`rail-btn${projectTab === "surface" ? " active" : ""}`}
-              onClick={() => setProjectTab("surface")}
-              title="Attack Surface & Recon"
-            >
-              <Radar size={17} strokeWidth={1.75} />
-              <span>Surface</span>
-            </button>
-
-            <button
-              type="button"
-              className={`rail-btn${projectTab === "findings" ? " active" : ""}`}
-              onClick={() => setProjectTab("findings")}
-              title="Findings & Proof"
-            >
-              <ShieldAlert size={17} strokeWidth={1.75} />
-              <span>Findings</span>
-              {confirmedFindingsCount > 0 && (
-                <span className="rail-badge">{confirmedFindingsCount}</span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              className={`rail-btn${projectTab === "admin" ? " active" : ""}`}
-              onClick={() => setProjectTab("admin")}
-              title="Scope, Reports & CVSS"
-            >
-              <FileSpreadsheet size={17} strokeWidth={1.75} />
-              <span>Scope</span>
-            </button>
-
-            <div className="rail-divider" />
-
-            <button
-              type="button"
-              className="rail-btn"
-              onClick={() => setView("playbooks")}
-              title="Bug Playbooks"
-            >
-              <BookOpen size={17} strokeWidth={1.75} />
-              <span>Play</span>
-            </button>
-
-            <button
-              type="button"
-              className="rail-btn"
-              onClick={() => setView("settings")}
-              title="Global LLM & MCP Settings"
-            >
-              <Settings size={17} strokeWidth={1.75} />
-              <span>Config</span>
-            </button>
-
-            <div className="spacer" />
-
-            <button
-              type="button"
-              className="rail-btn"
-              onClick={() => {
-                setView("portal");
-                refreshProjects();
-              }}
-              title="Back to All Targets"
-            >
-              <LayoutGrid size={17} strokeWidth={1.75} />
-              <span>Targets</span>
-            </button>
-          </aside>
-        )}
-
-        {/* MAIN WORKSPACE CANVAS */}
-        <main className="cockpit-main">
+        <main className="main-scroll">
+          <ErrorBoundary key={`${view}-${view === "project" ? projectTab : ""}-${pid}`}>
           {view === "portal" && (
             <ProjectsPortal
-              onSelectProject={(id) => handleOpenProject(id)}
+              onSelectProject={(id) => openProject(id)}
               onNewProject={() => setView("wizard")}
-              onOpenSettings={() => setView("settings")}
-              onOpenPlaybooks={() => setView("playbooks")}
             />
           )}
 
           {view === "wizard" && (
-            <div style={{ maxWidth: 960, margin: "0 auto", padding: "24px 20px", width: "100%" }}>
+            <div className="page narrow">
               <ProjectStepperWizard
-                onCancel={() => setView("portal")}
+                onCancel={openPortal}
                 onDone={(id) => {
                   refreshProjects();
-                  handleOpenProject(id);
+                  openProject(id);
                 }}
               />
             </div>
           )}
 
           {view === "settings" && (
-            <div style={{ maxWidth: 1080, margin: "0 auto", padding: "24px 20px", width: "100%" }}>
-              <GlobalSettings
-                onBack={() => {
-                  setView("portal");
-                  refreshProjects();
-                }}
-              />
+            <div className="page narrow">
+              <GlobalSettings onBack={openPortal} />
             </div>
           )}
 
           {view === "playbooks" && (
-            <div style={{ maxWidth: 1120, margin: "0 auto", padding: "24px 20px", width: "100%" }}>
-              <div className="row" style={{ justifyContent: "space-between", marginBottom: 14 }}>
-                <div>
-                  <span className="tac-label">Offensive Methodology</span>
-                  <h2 style={{ margin: "2px 0 0", fontSize: 18 }}>Hacker Playbooks per Bug Class</h2>
-                </div>
-                <button type="button" className="ghost small" onClick={() => setView("portal")}>
-                  <ChevronLeft size={13} /> Back to Targets
-                </button>
-              </div>
+            <div className="page">
+              <PageHeader
+                eyebrow="Knowledge base"
+                title="Playbooks"
+                subtitle="Hacker methodology for each vulnerability class. Edits apply immediately to matching, test plans, and the agent."
+              />
               <VulnClasses />
             </div>
           )}
 
           {view === "project" && (
             <>
-              {projectTab === "live" && (
-                <LiveAgentRoom pid={pid} setPid={setPid} projects={projectsList} />
+              {projectTab === "ops" && <LiveAgentRoom pid={pid} />}
+              {projectTab === "recon" && (
+                <ReconPanel
+                  pid={pid}
+                  onOpenSurface={(runId) => {
+                    setSurfaceRunId(runId);
+                    setProjectTab("surface");
+                  }}
+                />
               )}
               {projectTab === "surface" && (
                 <SurfaceAndTools
                   pid={pid}
-                  setPid={setPid}
-                  projects={projectsList}
-                  onNavigateToOps={() => setProjectTab("live")}
+                  initialRunId={surfaceRunId}
+                  onNavigateToOps={() => setProjectTab("ops")}
                 />
               )}
               {projectTab === "findings" && (
                 <FindingsWorkspace
                   pid={pid}
                   onFindingsCountUpdate={setConfirmedFindingsCount}
-                  onNavigateToOps={() => setProjectTab("live")}
+                  onNavigateToOps={() => setProjectTab("ops")}
                 />
               )}
-              {projectTab === "admin" && (
-                <ProjectAdmin pid={pid} setPid={setPid} projects={projectsList} />
+              {projectTab === "reports" && <ReportsPage pid={pid} />}
+              {projectTab === "scope" && <ScopePage pid={pid} />}
+              {projectTab === "settings" && (
+                <div className="page narrow">
+                  <PageHeader
+                    eyebrow="Project"
+                    title="Project settings"
+                    subtitle={`AI model overrides and tool connections for ${currentProjectName || `project #${pid}`}.`}
+                  />
+                  <ProjectSettings pid={pid} />
+                </div>
               )}
             </>
           )}
+          </ErrorBoundary>
         </main>
       </div>
-
-      {/* CTRL+K COMMAND PALETTE */}
-      {cmdOpen && (
-        <div
-          onClick={() => setCmdOpen(false)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(3, 5, 9, 0.72)",
-            backdropFilter: "blur(4px)",
-            display: "flex",
-            alignItems: "flex-start",
-            justifyContent: "center",
-            paddingTop: "12vh",
-            zIndex: 100,
-          }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="tac-panel"
-            style={{
-              width: "100%",
-              maxWidth: 520,
-              padding: 0,
-              overflow: "hidden",
-              borderColor: "var(--border-crimson)",
-              boxShadow: "0 20px 60px rgba(0, 0, 0, 0.7)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 14px", borderBottom: "1px solid var(--border)" }}>
-              <Search size={14} style={{ color: "var(--crimson)" }} />
-              <input
-                autoFocus
-                className="mono"
-                style={{ flex: 1, border: "none", background: "transparent", padding: 0, boxShadow: "none" }}
-                placeholder="Jump to workspace, target, or tool..."
-                value={cmdQuery}
-                onChange={(e) => setCmdQuery(e.target.value)}
-              />
-              <span className="badge mono">ESC</span>
-            </div>
-            <div style={{ maxHeight: 320, overflowY: "auto", padding: 8, display: "flex", flexDirection: "column", gap: 4 }}>
-              {[
-                { label: "Ops & Live Chat Console", action: () => { setView("project"); setProjectTab("live"); } },
-                { label: "Attack Surface & Recon Pipeline", action: () => { setView("project"); setProjectTab("surface"); } },
-                { label: "Findings, Chains & Diff Replayer", action: () => { setView("project"); setProjectTab("findings"); } },
-                { label: "Scope Rules, Reports & CVSS", action: () => { setView("project"); setProjectTab("admin"); } },
-                { label: "Bug Playbooks", action: () => setView("playbooks") },
-                { label: "Global LLM & MCP Config", action: () => setView("settings") },
-                { label: "All Targets (Operations Center)", action: () => setView("portal") },
-                { label: "+ Initialize New Target", action: () => setView("wizard") },
-                ...projectsList.map((p) => ({
-                  label: `Switch Target → #${p.id} ${p.name}`,
-                  action: () => handleOpenProject(p.id),
-                })),
-              ]
-                .filter((item) => item.label.toLowerCase().includes(cmdQuery.toLowerCase()))
-                .map((item, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    className="nav-btn"
-                    style={{ justifyContent: "flex-start", textAlign: "left", padding: "8px 10px" }}
-                    onClick={() => {
-                      item.action();
-                      setCmdOpen(false);
-                    }}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

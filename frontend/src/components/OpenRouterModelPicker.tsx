@@ -41,12 +41,12 @@ export function OpenRouterModelPicker({
   }, [query]);
 
   const popular = [
+    "openrouter/free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemma-4-31b-it:free",
+    "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4-pro",
     "openai/gpt-4o-mini",
-    "openai/gpt-4o",
-    "anthropic/claude-3.5-sonnet",
-    "google/gemini-flash-1.5",
-    "meta-llama/llama-3.3-70b-instruct",
-    "deepseek/deepseek-chat",
   ];
 
   return (
@@ -59,7 +59,7 @@ export function OpenRouterModelPicker({
         style={{ width: "100%", marginTop: 4 }}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        placeholder="e.g. anthropic/claude-3.5-sonnet or meta-llama/llama-3.3-70b-instruct:free"
+        placeholder="e.g. openrouter/free or nvidia/nemotron-3-ultra-550b-a55b:free"
         list="openrouter-model-catalog"
       />
       <datalist id="openrouter-model-catalog">

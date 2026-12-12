@@ -12,7 +12,14 @@ from fastapi.testclient import TestClient
 from backend.app.main import app
 from backend.app.recon import fallbacks, pipeline
 from backend.app.recon.pipeline import ReconPipeline
-from backend.app.recon.tools import STAGES, availability, resolve_wordlist
+from backend.app.recon.tools import (
+    STAGES,
+    availability,
+    normalize_domain,
+    resolve_wordlist,
+    safe_dirname,
+    valid_domain,
+)
 
 client = TestClient(app)
 
@@ -39,7 +46,62 @@ def test_wordlist_resolution_order(tmp_path):
     path, label = resolve_wordlist(str(mine))
     assert (path, label) == (str(mine), "explicit")
     path2, label2 = resolve_wordlist("/nonexistent-xyz.txt")
-    assert label2 in ("seclists", "bundled-mini", "missing")
+    assert label2 in ("seclists", "bundled-mini")
+    assert path2 and __import__("pathlib").Path(path2).is_file()
+
+
+def test_domain_normalization_and_safe_artifact_dir():
+    assert normalize_domain("*.Example.COM") == "example.com"
+    assert normalize_domain("%2Aexample.com") == "example.com"
+    assert normalize_domain("https://localhost:3000/some/path") == "localhost:3000"
+    assert safe_dirname("127.0.0.1:8099") == "127.0.0.1_8099"
+    assert valid_domain("localhost:3000")
+    assert valid_domain("*.example.com")
+    assert not valid_domain("http://x y/z")
+
+
+def test_pipeline_uses_safe_default_outdir_for_host_port(tmp_path, monkeypatch):
+    import backend.app.recon.pipeline as P
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(P, "find_tool", lambda name: None)
+
+    async def allow(url):
+        return ("allowed", "allow:test")
+
+    pipe = ReconPipeline(domain="localhost:3000", stages=["subdomains"],
+                         scope_check=allow)
+    summary = asyncio.run(pipe.run())
+    assert summary["domain"] == "localhost:3000"
+    run_dir = tmp_path / "artifacts" / "recon" / "localhost_3000"
+    assert (run_dir / "SUMMARY.txt").is_file()
+    assert (run_dir / "summary.json").is_file()
+    assert (run_dir / "logs" / "recon.log").is_file()
+
+
+def test_pipeline_keeps_going_when_a_stage_fails(tmp_path, monkeypatch):
+    import backend.app.recon.pipeline as P
+    monkeypatch.setattr(P, "find_tool", lambda name: None)
+
+    async def allow(url):
+        return ("allowed", "allow:test")
+
+    async def boom(self, seeds):
+        raise RuntimeError("tool exploded")
+
+    monkeypatch.setattr(ReconPipeline, "stage_live", boom)
+    pipe = ReconPipeline(domain="example.com", outdir=str(tmp_path / "r3"),
+                         stages=["live"], scope_check=allow)
+    summary = asyncio.run(pipe.run())
+    assert "live" in summary["stage_errors"]
+    assert (tmp_path / "r3" / "SUMMARY.txt").is_file()
+
+
+def test_read_lines_capped(tmp_path):
+    f = tmp_path / "big.txt"
+    f.write_text("\n".join(str(i) for i in range(10)) + "\n")
+    lines, total = pipeline._read_lines_capped(f, 3)
+    assert lines == ["0", "1", "2"]
+    assert total == 10
 
 
 def test_crtsh_parsing(monkeypatch):
@@ -185,3 +247,81 @@ def test_recon_api_run_and_history(monkeypatch):
     hist = client.get(f"/projects/{pid}/recon/runs").json()
     assert any(h["run_id"] == run_id for h in hist)
     assert client.get(f"/projects/{pid}/recon/runs/nope").status_code == 404
+
+    # Simulate a backend restart: the in-memory RUNS table is gone, but the
+    # run record + summary must still come back from the database.
+    from backend.app.recon.pipeline import RUNS as _RUNS
+    _RUNS.clear()
+    hist2 = client.get(f"/projects/{pid}/recon/runs").json()
+    assert any(h["run_id"] == run_id for h in hist2)
+    st2 = client.get(f"/projects/{pid}/recon/runs/{run_id}")
+    assert st2.status_code == 200
+    assert st2.json()["run_id"] == run_id
+
+
+def test_surface_groups_hosts_urls_endpoints_and_files(tmp_path):
+    from backend.app.db.models import Asset, Endpoint, Parameter
+    from backend.app.db.session import get_db_session
+    from backend.app.recon import store as recon_store
+
+    pid = client.post("/projects", json={"name": "recon-surface"}).json()["id"]
+    outdir = tmp_path / "artifacts" / "recon" / "example.com"
+    for sub in ("subdomains", "urls", "scans", "ffuf", "logs"):
+        (outdir / sub).mkdir(parents=True, exist_ok=True)
+    (outdir / "subdomains" / "all_subs.txt").write_text(
+        "example.com\na.example.com\ndead.example.com\n", encoding="utf-8")
+    (outdir / "subdomains" / "live.txt").write_text(
+        json.dumps({"url": "https://a.example.com", "status_code": 200,
+                    "title": "A", "tech": ["nginx"]}) + "\n", encoding="utf-8")
+    (outdir / "urls" / "all_urls.txt").write_text(
+        "https://a.example.com/\n"
+        "https://a.example.com/api/users?id=1\n"
+        "https://a.example.com/static/app.js\n"
+        "https://a.example.com/.env\n",
+        encoding="utf-8",
+    )
+    (outdir / "ffuf" / "a.json").write_text(json.dumps(
+        {"results": [{"url": "https://a.example.com/admin", "status": 301, "length": 0}]}),
+        encoding="utf-8")
+
+    run_id = "recon-surface-test"
+    with get_db_session() as s:
+        asset = Asset(project_id=pid, host="a.example.com", scheme="https", port=443)
+        s.add(asset)
+        s.commit()
+        s.refresh(asset)
+        ep = Endpoint(asset_id=asset.id, method="GET", path_template="/api/users")
+        s.add(ep)
+        s.commit()
+        s.refresh(ep)
+        s.add(Parameter(endpoint_id=ep.id, name="id", location="query"))
+        s.commit()
+        recon_store.create_run(s, run_id=run_id, project_id=pid, domain="example.com",
+                               stages=["live", "crawl"], outdir=str(outdir))
+        recon_store.update_run(s, run_id, status="completed", summary={
+            "domain": "example.com", "subdomains": 3, "live_hosts": 1, "urls": 4,
+        }, ended=True)
+
+    r = client.get(f"/projects/{pid}/recon/runs/{run_id}/surface")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["counts"]["subdomains"] == 3
+    by_host = {h["host"]: h for h in data["subdomains"]}
+    assert by_host["a.example.com"]["live"] is True
+    assert by_host["a.example.com"]["endpoints"] == 1
+    assert by_host["dead.example.com"]["live"] is False
+
+    kinds = {u["url"]: u["kind"] for u in data["urls"]}
+    assert kinds["https://a.example.com/api/users?id=1"] == "api"
+    assert kinds["https://a.example.com/.env"] == "file"
+    assert kinds["https://a.example.com/static/app.js"] == "asset"
+    assert any(f["url"].endswith("/.env") and f["sensitive"] for f in data["files"])
+    assert data["others"]["ffuf"][0]["url"].endswith("/admin")
+
+    # SSE returns a final snapshot for a terminal run and then closes.
+    stream = client.get(f"/projects/{pid}/recon/runs/{run_id}/stream")
+    assert stream.status_code == 200
+    assert "event: snapshot" in stream.text
+    assert run_id in stream.text
+    missing = client.get(f"/projects/{pid}/recon/runs/missing/stream")
+    assert "error" in missing.text

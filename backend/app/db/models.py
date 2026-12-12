@@ -111,8 +111,11 @@ class Hypothesis(SQLModel, table=True):
     vuln_class_id: Optional[int] = Field(default=None, foreign_key="vulnclass.id")
     title: str
     category: str = ""
-    status: str = "observed"  # observed|hypothesis|needs-evidence|testing|confirmed|rejected|inconclusive|report-drafted|reviewed|closed
+    status: str = "observed"  # observed|hypothesis|needs-evidence|testing|confirmed|rejected|inconclusive|report-drafted|reviewed|closed|fixed
     rationale: str = ""
+    fingerprint: str = ""
+    poe_level: str = "none"  # none | weak | strong | verified
+    retest_status: str = ""  # "" | still_reproducible | fixed | cannot_confirm
     updated_at: datetime = Field(default_factory=_now)
 
 
@@ -178,6 +181,7 @@ class ProjectSettings(SQLModel, table=True):
     llm_api_key: str = ""  # stored server-side, only ever exposed masked
     llm_model: str = ""
     disabled_recon_tools_json: str = "[]"
+    noise_profile: str = "balanced"  # off | quiet | balanced | aggressive
     updated_at: datetime = Field(default_factory=_now)
 
 
@@ -216,6 +220,26 @@ class ReconProfile(SQLModel, table=True):
     tools_json: str = "{}"
     phase_order_json: str = '["subdomains", "live", "crawl", "bruteforce", "scan"]'
     created_at: datetime = Field(default_factory=_now)
+
+
+class ReconRun(SQLModel, table=True):
+    """Durable recon run record so history/results survive backend restarts.
+
+    The live pipeline keeps an in-memory `RUNS` entry for fast polling; this
+    row is the source of truth once a run finishes (summary_json + artifacts).
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: str = Field(index=True, unique=True)
+    project_id: int = Field(foreign_key="project.id")
+    domain: str = ""
+    status: str = "running"  # running | completed | stopped | error
+    stages_json: str = "[]"
+    summary_json: str = "{}"
+    outdir: str = ""
+    error: str = ""
+    started_at: datetime = Field(default_factory=_now)
+    ended_at: Optional[datetime] = None
 
 
 class Job(SQLModel, table=True):
@@ -350,5 +374,31 @@ class Watcher(SQLModel, table=True):
     webhook_url_enc: str = ""  # encrypted alert webhook (Telegram/Discord)
     last_checked_at: Optional[datetime] = None
     last_summary_json: str = "{}"
+    enabled: bool = True
+    created_at: datetime = Field(default_factory=_now)
+
+
+class CoverageEntry(SQLModel, table=True):
+    """Per-surface, per-risk-class coverage ledger (ARTEX-style coverage tracking)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    surface: str  # URL, endpoint template, parameter, or host
+    risk_area: str  # vuln class, e.g. idor, sqli, xss, ssrf
+    outcome: str = "needs_follow_up"  # reported | no_issue_found | ruled_out | not_applicable | needs_follow_up
+    evidence: str = ""  # required for no_issue_found / reported (exchange_id, test_id, etc.)
+    reason: str = ""  # required for ruled_out / not_applicable
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class InterceptRule(SQLModel, table=True):
+    """Operator interception/approval rules (string, regex, or argv_prefix)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: Optional[int] = Field(default=None, foreign_key="project.id")
+    name: str = ""
+    match_type: str = "argv_prefix"  # string | regex | argv_prefix
+    pattern: str = ""  # JSON array for argv_prefix, else string/regex
+    action: str = "ask"  # allow | deny | ask
     enabled: bool = True
     created_at: datetime = Field(default_factory=_now)

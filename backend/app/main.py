@@ -33,6 +33,13 @@ from backend.app.scope.engine import (
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    try:
+        from backend.app.db.session import engine
+        from backend.app.recon.store import mark_interrupted
+        with Session(engine) as _s:
+            mark_interrupted(_s)
+    except Exception:
+        pass
     yield
 
 
@@ -117,6 +124,7 @@ class AgentLaunchIn(BaseModel):
     focus_vuln_ids: list[int] = []
     enabled_tools: list[str] = ["httpx"]
     max_steps: int = 15
+    mode: str = "supervised"  # supervised | autonomous
 
 
 class AgentControlIn(BaseModel):
@@ -839,6 +847,7 @@ async def launch_agent(pid: int, body: AgentLaunchIn, s: Session = Depends(get_s
         focus_vuln_ids=body.focus_vuln_ids,
         enabled_tools=body.enabled_tools,
         max_steps=body.max_steps,
+        mode=body.mode,
     )
     return res
 
@@ -1077,8 +1086,10 @@ def delete_connection(pid: int, cid: int, s: Session = Depends(get_session)):
 class ReconRunIn(BaseModel):
     domain: str
     stages: list[str] = ["subdomains", "live", "crawl", "bruteforce", "scan"]
+    tools: list[str] | None = None
     threads: int = 50
     wordlist: str = ""
+    max_urls: int = 5000
     authorization_confirmed: bool = False
 
 
@@ -1207,6 +1218,7 @@ async def recon_run(pid: int, body: ReconRunIn, s: Session = Depends(get_session
 
     from backend.app.db.session import get_db_session
     from backend.app.integrations.ingest import ingest_items
+    from backend.app.recon import store as recon_store
     from backend.app.recon.pipeline import RUNS, STAGES, ReconPipeline
     from backend.app.scope.engine import evaluate_scope as _eval_scope
 
@@ -1214,11 +1226,20 @@ async def recon_run(pid: int, body: ReconRunIn, s: Session = Depends(get_session
     if not p:
         raise HTTPException(404, "Project not found")
     from backend.app.hardening import guard_active as _guard_recon
+    from backend.app.recon.tools import TOOLS
     _stages = [st for st in body.stages if st in STAGES] or list(STAGES)
+    if body.tools is not None:
+        selected_tools = {t for t in body.tools if t in TOOLS}
+        tool_stages = {TOOLS[t]["stage"] for t in selected_tools}
+        _stages = [st for st in _stages if st in tool_stages]
+        if not _stages:
+            raise HTTPException(400, "Select at least one stage/tool to run")
     _guard_recon(s, pid, "recon.scan" if "scan" in _stages else "recon")
-    domain = (body.domain or "").strip().lower().lstrip("*.")
-    if not domain or "/" in domain or " " in domain:
-        raise HTTPException(400, "domain must be a bare hostname (e.g. target.com)")
+    from backend.app.recon.tools import normalize_domain as _normalize_domain
+    from backend.app.recon.tools import valid_domain as _valid_domain
+    domain = _normalize_domain(body.domain or "")
+    if not domain or "/" in domain or " " in domain or not _valid_domain(domain):
+        raise HTTPException(400, "domain must be a bare hostname (e.g. target.com or localhost:3000)")
     if not body.authorization_confirmed:
         raise HTTPException(400, "authorization_confirmed must be true — confirm you may test this target")
     allowed, rule = "blocked", "default-deny"
@@ -1244,17 +1265,34 @@ async def recon_run(pid: int, body: ReconRunIn, s: Session = Depends(get_session
 
     async def _progress(kind: str, data: dict) -> None:
         await event_bus.publish(pid, kind, {"run_id": pipe.run_id, **data})
+        # checkpoint stage/summary so a crash still leaves a useful record
+        try:
+            with get_db_session() as _s:
+                partial = dict(pipe.summary)
+                if data.get("stage"):
+                    partial["current_stage"] = data["stage"]
+                if pipe.log_lines:
+                    partial["log_tail"] = pipe.log_lines[-40:]
+                recon_store.update_run(_s, pipe.run_id, summary=partial,
+                                       outdir=str(pipe.outdir))
+        except Exception:
+            pass
 
-    disabled_tools = _get_disabled_recon_tools(s, pid)
+    if body.tools is not None:
+        disabled_tools = set(TOOLS.keys()) - {t for t in body.tools if t in TOOLS}
+    else:
+        disabled_tools = _get_disabled_recon_tools(s, pid)
     pipe = ReconPipeline(domain=domain, stages=stages, threads=body.threads,
                          wordlist=body.wordlist, scope_check=_scope_check,
                          ingest=_ingest, progress=_progress,
-                         disabled_tools=disabled_tools)
+                         disabled_tools=disabled_tools, max_urls=body.max_urls)
     RUNS[pipe.run_id] = {"run_id": pipe.run_id, "project_id": pid, "domain": domain,
                          "status": "running", "stages": stages,
                          "current_stage": stages[0] if stages else "",
-                         "log_tail": [],
+                         "log_tail": [], "outdir": str(pipe.outdir),
                          "started_at": datetime.now(timezone.utc).isoformat(), "summary": {}}
+    recon_store.create_run(s, run_id=pipe.run_id, project_id=pid, domain=domain,
+                           stages=stages, outdir=str(pipe.outdir))
     audit_log(s, project_id=pid, actor="recon", action="recon.launch",
               target=f"{domain}:{pipe.run_id}", result="allowed")
 
@@ -1264,15 +1302,27 @@ async def recon_run(pid: int, body: ReconRunIn, s: Session = Depends(get_session
             RUNS[pipe.run_id].update(status="completed", current_stage="done", summary=summary,
                                      ended_at=datetime.now(timezone.utc).isoformat())
             with get_db_session() as _s:
+                recon_store.update_run(_s, pipe.run_id, status="completed", summary=summary,
+                                       outdir=str(pipe.outdir), ended=True)
                 audit_log(_s, project_id=pid, actor="recon", action="recon.complete",
                           target=f"{domain}:{pipe.run_id}", result="allowed")
         except _asyncio.CancelledError:
-            RUNS[pipe.run_id].update(status="stopped", summary=dict(pipe.summary),
+            partial = dict(pipe.summary)
+            partial["log_tail"] = pipe.log_lines[-40:]
+            RUNS[pipe.run_id].update(status="stopped", summary=partial,
                                      log_tail=pipe.log_lines[-40:],
                                      ended_at=datetime.now(timezone.utc).isoformat())
+            with get_db_session() as _s:
+                recon_store.update_run(_s, pipe.run_id, status="stopped", summary=partial,
+                                       outdir=str(pipe.outdir), ended=True)
         except Exception as ex:
+            partial = dict(pipe.summary)
+            partial["log_tail"] = pipe.log_lines[-40:]
             RUNS[pipe.run_id].update(status="error", error=str(ex)[:500],
-                                     log_tail=pipe.log_lines[-40:])
+                                     summary=partial, log_tail=pipe.log_lines[-40:])
+            with get_db_session() as _s:
+                recon_store.update_run(_s, pipe.run_id, status="error", error=str(ex),
+                                       summary=partial, outdir=str(pipe.outdir), ended=True)
 
     task = _asyncio.create_task(_bg())
     RUNS.setdefault("_tasks", {})[pipe.run_id] = task
@@ -1281,41 +1331,141 @@ async def recon_run(pid: int, body: ReconRunIn, s: Session = Depends(get_session
 
 @app.post("/projects/{pid}/recon/runs/{run_id}/stop")
 async def recon_stop_run(pid: int, run_id: str, s: Session = Depends(get_session)):
+    from backend.app.recon import store as recon_store
     from backend.app.recon.pipeline import RUNS
 
     if not s.get(Project, pid):
         raise HTTPException(404, "Project not found")
     run = RUNS.get(run_id)
-    if not run or run.get("project_id") != pid:
+    db_row = recon_store.get_run(s, run_id)
+    if (not run or run.get("project_id") != pid) and (not db_row or db_row.project_id != pid):
         raise HTTPException(404, "recon run not found")
     task = RUNS.get("_tasks", {}).get(run_id)
     if task and not task.done():
         task.cancel()
-    run["status"] = "stopped"
-    run["ended_at"] = datetime.now(timezone.utc).isoformat()
+    if run:
+        run["status"] = "stopped"
+        run["ended_at"] = datetime.now(timezone.utc).isoformat()
+    summary = dict(run.get("summary") or {}) if run else {}
+    if db_row:
+        summary = dict(summary or {})
+        recon_store.update_run(s, run_id, status="stopped", summary=summary or None,
+                               outdir=db_row.outdir, ended=True)
+        if not run:
+            run = recon_store.to_dict(db_row)
+            run["status"] = "stopped"
+    audit_log(s, project_id=pid, actor="recon", action="recon.stop",
+              target=f"{run_id}", result="allowed")
     await event_bus.publish(pid, "recon_stage", {"run_id": run_id, "stage": "stopped"})
     return run
 
 
+def _run_started_key(r: dict) -> float:
+    try:
+        return datetime.fromisoformat(str(r.get("started_at", ""))).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
 @app.get("/projects/{pid}/recon/runs")
 def recon_runs(pid: int, s: Session = Depends(get_session)):
+    from backend.app.recon import store as recon_store
     from backend.app.recon.pipeline import RUNS
 
     if not s.get(Project, pid):
         raise HTTPException(404, "Project not found")
-    return [r for k, r in RUNS.items() if k != "_tasks" and isinstance(r, dict) and r.get("project_id") == pid]
+    merged = {r.run_id: recon_store.to_dict(r) for r in recon_store.list_runs(s, pid)}
+    for key, run in RUNS.items():
+        if key == "_tasks" or not isinstance(run, dict) or run.get("project_id") != pid:
+            continue
+        merged[run.get("run_id") or key] = run  # live entry wins while running
+    return sorted(merged.values(), key=_run_started_key)
 
 
 @app.get("/projects/{pid}/recon/runs/{run_id}")
 def recon_run_status(pid: int, run_id: str, s: Session = Depends(get_session)):
+    from backend.app.recon import store as recon_store
     from backend.app.recon.pipeline import RUNS
 
     if not s.get(Project, pid):
         raise HTTPException(404, "Project not found")
     run = RUNS.get(run_id)
-    if not run or run.get("project_id") != pid:
+    if run and run.get("project_id") == pid:
+        return run
+    row = recon_store.get_run(s, run_id)
+    if not row or row.project_id != pid:
         raise HTTPException(404, "recon run not found")
-    return run
+    return recon_store.to_dict(row)
+
+
+@app.get("/projects/{pid}/recon/runs/{run_id}/surface")
+def recon_run_surface(pid: int, run_id: str, s: Session = Depends(get_session)):
+    """Relationship-aware findings for one recon run.
+
+    Combines the run's on-disk artifacts (subdomains, URLs, files, ffuf,
+    nuclei) with the imported Asset/Endpoint/Parameter rows so the UI can
+    navigate root → subdomain → endpoint/file without guessing.
+    """
+    from backend.app.recon.surface import build_surface
+
+    if not s.get(Project, pid):
+        raise HTTPException(404, "Project not found")
+    data = build_surface(s, pid, run_id)
+    if data is None:
+        raise HTTPException(404, "recon run not found")
+    return data
+
+
+@app.get("/projects/{pid}/recon/surface")
+def recon_latest_surface(pid: int, run_id: str = "", s: Session = Depends(get_session)):
+    """Latest (or explicitly selected) recon surface for the project."""
+    from backend.app.recon.surface import build_surface
+
+    if not s.get(Project, pid):
+        raise HTTPException(404, "Project not found")
+    data = build_surface(s, pid, run_id)
+    if data is None:
+        raise HTTPException(404, "no recon run has been recorded for this project")
+    return data
+
+
+@app.get("/projects/{pid}/recon/runs/{run_id}/stream")
+async def recon_run_stream(pid: int, run_id: str):
+    """SSE stream of live recon state + logs.
+
+    Each ``snapshot`` event carries the current run object (status, stage,
+    summary) and the recent log lines.  The stream closes once the run is no
+    longer ``running``; clients can then fetch the persisted run/surface.
+    """
+    import asyncio
+
+    from backend.app.db.session import get_db_session
+    from backend.app.recon.surface import run_snapshot
+
+    def _snapshot() -> dict[str, Any] | None:
+        with get_db_session() as _s:
+            return run_snapshot(_s, pid, run_id)
+
+    async def _gen():
+        while True:
+            data = await asyncio.to_thread(_snapshot)
+            if data is None:
+                yield "event: error\ndata: {\"detail\":\"recon run not found\"}\n\n"
+                return
+            yield f"event: snapshot\ndata: {json.dumps(data, default=str)}\n\n"
+            if data["run"].get("status") != "running":
+                return
+            await asyncio.sleep(1.0)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------- Slice 5: Three-Tier Validation Engine ----------
@@ -1369,7 +1519,27 @@ def evidence_checklist(hid: int, s: Session = Depends(get_session)):
     checklist["hypothesis_id"] = hid
     checklist["hypothesis_title"] = h.title
     checklist["hypothesis_status"] = h.status
+    checklist["evidence"] = [
+        {"id": e.id, "kind": e.kind, "supports": e.supports, "artifact_ref": e.artifact_ref}
+        for e in evs
+    ]
     return checklist
+
+
+class AutoVerifyIn(BaseModel):
+    auto_confirm: bool = True
+
+
+@app.post("/hypotheses/{hid}/auto-verify")
+async def auto_verify_hypothesis(hid: int, body: AutoVerifyIn = AutoVerifyIn(), s: Session = Depends(get_session)):
+    """Have the agent run scope-checked differential probes & verify a hypothesis automatically."""
+    from backend.app.hardening import guard_active
+
+    h = s.get(Hypothesis, hid)
+    if not h:
+        raise HTTPException(404, "hypothesis not found")
+    guard_active(s, h.project_id, "agent")
+    return await orchestrator.verify_hypothesis_with_agent(hid, auto_confirm=body.auto_confirm)
 
 
 @app.post("/projects/{pid}/validate/differential")
@@ -1694,16 +1864,18 @@ def benchmark_results():
 
 # ---------- AI Model Settings & API Key Configuration ----------
 class LlmSettingsIn(BaseModel):
-    provider: str  # openai | anthropic | gemini | openrouter | none
-    api_key: str
+    provider: str  # openai | anthropic | gemini | openrouter | custom | none
+    api_key: str = ""
     model: str = ""
+    base_url: str = ""
     persist: bool = True
 
 
 class LlmTestIn(BaseModel):
     provider: str
-    api_key: str
+    api_key: str = ""
     model: str = ""
+    base_url: str = ""
 
 
 @app.get("/settings/llm")
@@ -1716,7 +1888,13 @@ def get_llm_settings():
 def update_llm_settings(body: LlmSettingsIn):
     from backend.app.agent.llm import set_runtime_llm_config
     try:
-        return set_runtime_llm_config(body.provider, body.api_key, body.model, persist_env=body.persist)
+        return set_runtime_llm_config(
+            body.provider,
+            body.api_key,
+            body.model,
+            persist_env=body.persist,
+            base_url=body.base_url,
+        )
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -1724,13 +1902,13 @@ def update_llm_settings(body: LlmSettingsIn):
 @app.post("/settings/llm/test")
 async def test_llm_settings(body: LlmTestIn):
     from backend.app.agent.llm import test_llm_connection
-    return await test_llm_connection(body.provider, body.api_key, body.model)
+    return await test_llm_connection(body.provider, body.api_key, body.model, base_url=body.base_url)
 
 
 @app.delete("/settings/llm")
-def delete_llm_settings():
+def delete_llm_settings(persist: bool = False):
     from backend.app.agent.llm import clear_runtime_llm_config
-    return clear_runtime_llm_config()
+    return clear_runtime_llm_config(clear_persisted=persist)
 
 
 @app.get("/settings/llm/providers")
@@ -1795,16 +1973,18 @@ def update_project_llm_settings(pid: int, body: ProjectLlmSettingsIn, s: Session
         raise HTTPException(404, "Project not found")
 
     prov = (body.provider or "").lower().strip()
-    if prov and prov not in ("openai", "anthropic", "gemini", "openrouter", "none"):
+    if prov and prov not in ("openai", "anthropic", "gemini", "openrouter", "custom", "none"):
         raise HTTPException(400, f"Unsupported provider: {body.provider}")
-    if not body.use_global_llm and prov not in ("openai", "anthropic", "gemini", "openrouter"):
-        raise HTTPException(400, "provider must be openai|anthropic|gemini|openrouter when use_global_llm=false")
-    if not body.use_global_llm and not body.api_key.strip():
-        raise HTTPException(400, "api_key is required when use_global_llm=false")
+    if not body.use_global_llm and prov not in ("openai", "anthropic", "gemini", "openrouter", "custom"):
+        raise HTTPException(400, "provider must be openai|anthropic|gemini|openrouter|custom when use_global_llm=false")
 
     row = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
     if not row:
         row = ProjectSettings(project_id=pid)
+    effective_key = body.api_key.strip() or (row.llm_api_key if row.llm_provider == prov else "")
+    if not body.use_global_llm and not effective_key:
+        raise HTTPException(400, "api_key is required when use_global_llm=false")
+
     if body.use_global_llm:
         row.use_global_llm = True
         row.llm_provider = ""
@@ -1813,7 +1993,7 @@ def update_project_llm_settings(pid: int, body: ProjectLlmSettingsIn, s: Session
     else:
         row.use_global_llm = False
         row.llm_provider = prov
-        row.llm_api_key = body.api_key.strip()
+        row.llm_api_key = effective_key
         row.llm_model = body.model.strip() or _default_model_for(prov)
     from datetime import datetime, timezone
     row.updated_at = datetime.now(timezone.utc)
@@ -1850,7 +2030,7 @@ async def test_project_llm_settings(pid: int, body: LlmTestIn, s: Session = Depe
     p = s.get(Project, pid)
     if not p:
         raise HTTPException(404, "Project not found")
-    return await test_llm_connection(body.provider, body.api_key, body.model)
+    return await test_llm_connection(body.provider, body.api_key, body.model, base_url=body.base_url)
 
 
 # ---------- HackBot body: skills, recon profiles, jobs, chat, surface graph, OOB ----------

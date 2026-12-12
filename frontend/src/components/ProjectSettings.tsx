@@ -3,7 +3,7 @@ import { api } from "../api/client";
 import { OpenRouterModelPicker } from "./OpenRouterModelPicker";
 
 const PROVIDERS = [
-  { id: "openrouter", label: "OpenRouter (all models)", defaultModel: "openai/gpt-4o-mini", placeholder: "sk-or-v1-..." },
+  { id: "openrouter", label: "OpenRouter (all models)", defaultModel: "openrouter/free", placeholder: "sk-or-v1-..." },
   { id: "anthropic", label: "Anthropic Claude", defaultModel: "claude-3-5-sonnet-20241022", placeholder: "sk-ant-api03-..." },
   { id: "openai", label: "OpenAI GPT", defaultModel: "gpt-4o-mini", placeholder: "sk-proj-..." },
   { id: "gemini", label: "Google Gemini", defaultModel: "gemini-1.5-flash", placeholder: "AIzaSy..." },
@@ -18,8 +18,8 @@ export function ProjectSettings({ pid }: { pid: number }) {
   const [error, setError] = useState("");
 
   const [useGlobal, setUseGlobal] = useState(true);
-  const [provider, setProvider] = useState("anthropic");
-  const [model, setModel] = useState("claude-3-5-sonnet-20241022");
+  const [provider, setProvider] = useState("openrouter");
+  const [model, setModel] = useState("openrouter/free");
   const [apiKey, setApiKey] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState(false);
