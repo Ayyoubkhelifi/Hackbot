@@ -94,11 +94,23 @@ async def run_worker_intent(
             break
 
         messages = compact_context_messages(messages, max_chars=24000, keep_recent=6)
-        try:
-            step = await call_llm_chat_step(messages, sys_prompt, project_id=project_id)
-        except Exception as ex:
+        step = None
+        last_llm_err = ""
+        for attempt in range(1, 4):
+            try:
+                step = await call_llm_chat_step(messages, sys_prompt, project_id=project_id)
+                break
+            except Exception as ex:
+                last_llm_err = str(ex)
+                if attempt < 3:
+                    await event_bus.publish(project_id, "log", {
+                        "level": "warn",
+                        "msg": f"[{worker_name}] LLM error on turn {turn} (retry {attempt}/3): {last_llm_err[:160]}",
+                    })
+                    await asyncio.sleep(1.5 * attempt)
+        if step is None:
             final_state = "blocked"
-            summary = f"LLM error on turn {turn}: {ex}"
+            summary = f"LLM error on turn {turn}: {last_llm_err}"
             break
 
         if step.get("thinking"):

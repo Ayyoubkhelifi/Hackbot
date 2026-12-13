@@ -929,10 +929,17 @@ def list_chat_sessions(pid: int, s: Session = Depends(get_session)):
             select(ChatMessage).where(ChatMessage.session_id == cs.id).order_by(ChatMessage.id.asc())
         ).all()
         last_msg = msgs[-1].content if msgs else ""
+        if last_msg:
+            import re as _re
+            clean_preview = _re.sub(r"<!--THINKING-->[\s\S]*?(?:<!--/THINKING-->|$)\s*", "", last_msg)
+            clean_preview = _re.sub(r"<!--TOOLS-->[\s\S]*?(?:<!--/TOOLS-->|$)\s*", "", clean_preview).strip()
+            preview = clean_preview.splitlines()[0][:80] if clean_preview else ""
+        else:
+            preview = ""
         items.append({
             **cs.model_dump(mode="json"),
             "message_count": len(msgs),
-            "preview": last_msg.replace("<!--THINKING-->", "").splitlines()[0][:80] if last_msg else "",
+            "preview": preview,
         })
     return {"items": items}
 
@@ -1050,20 +1057,27 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
         s.add(ChatMessage(project_id=pid, session_id=active_session_id, role="user", content=display_user[:4000]))
         s.commit()
 
-    # Load recent chat history for THIS session
+    # Load recent chat history for THIS session (strip UI-only thinking/tool blocks before sending to LLM)
+    import re as _re_hist
     history_rows = s.exec(
         select(ChatMessage)
         .where(ChatMessage.project_id == pid, ChatMessage.session_id == active_session_id)
         .order_by(ChatMessage.id.desc())
         .limit(12)
     ).all()
-    llm_messages = [
-        {"role": "assistant" if r.role == "agent" else r.role, "content": r.content}
-        for r in reversed(history_rows)
-        if r.role in ("user", "agent", "assistant")
-    ]
+    llm_messages = []
+    for r in reversed(history_rows):
+        if r.role not in ("user", "agent", "assistant"):
+            continue
+        clean_c = _re_hist.sub(r"<!--THINKING-->[\s\S]*?(?:<!--/THINKING-->|$)\s*", "", r.content or "")
+        clean_c = _re_hist.sub(r"<!--TOOLS-->[\s\S]*?(?:<!--/TOOLS-->|$)\s*", "", clean_c).strip()
+        if clean_c:
+            llm_messages.append({"role": "assistant" if r.role == "agent" else r.role, "content": clean_c})
     if not llm_messages:
         llm_messages = [{"role": "user", "content": display_user}]
+
+    ps_mode = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    is_autonomous = bool(ps_mode and ps_mode.agent_mode == "autonomous")
 
     scope_rules = s.exec(select(ScopeRule).where(ScopeRule.project_id == pid)).all()
     hyps_all = s.exec(select(Hypothesis).where(Hypothesis.project_id == pid)).all()
@@ -1093,6 +1107,28 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
         tool_notes: list[str] = []
         full_reply_parts: list[str] = []
         full_thinking_parts: list[str] = []
+        executed_tools: list[dict[str, Any]] = []
+
+        def _persist_agent_turn(reply_override: str = "") -> Optional[int]:
+            final_text = (reply_override or "".join(full_reply_parts)).strip()[:16000]
+            thinking_text = "".join(full_thinking_parts).strip()[:16000]
+            if not (final_text or thinking_text or executed_tools):
+                return None
+            parts: list[str] = []
+            if thinking_text:
+                parts.append(f"<!--THINKING-->{thinking_text}<!--/THINKING-->")
+            if executed_tools:
+                tools_json = json.dumps(executed_tools[:30], ensure_ascii=False)[:6000]
+                parts.append(f"<!--TOOLS-->{tools_json}<!--/TOOLS-->")
+            if final_text:
+                parts.append(final_text)
+            persisted_body = "\n".join(parts)
+            with get_session_direct() as db_s:
+                msg = ChatMessage(project_id=pid, session_id=active_session_id, role="agent", content=persisted_body)
+                db_s.add(msg)
+                db_s.commit()
+                db_s.refresh(msg)
+                return msg.id
 
         # Optional inline verification / probe step when requested or when verifying an attached hypothesis
         wants_verify = (
@@ -1109,17 +1145,31 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
             })
             try:
                 from backend.app.agent.orchestrator import orchestrator
-                ps_mode = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
-                is_auto = bool(ps_mode and ps_mode.agent_mode == "autonomous")
+                is_auto = is_autonomous
                 v_res = await orchestrator.verify_hypothesis_with_agent(attached_hyp.id, auto_confirm=is_auto)
                 tool_notes.append(f"Verification result: {json.dumps(v_res)}")
+                v_summary = f"Status: {v_res.get('status', 'checked')} · {v_res.get('summary', v_res.get('verdict', 'completed'))}"
+                executed_tools.append({
+                    "id": f"tc-{attached_hyp.id}",
+                    "tool": "verify_hypothesis",
+                    "target": f"Hypothesis #{attached_hyp.id}: {attached_hyp.title}"[:140],
+                    "status": "ok",
+                    "summary": v_summary[:240],
+                })
                 yield _sse("tool_result", {
                     "id": f"tc-{attached_hyp.id}",
                     "status": "ok",
-                    "summary": f"Status: {v_res.get('status', 'checked')} · {v_res.get('summary', v_res.get('verdict', 'completed'))}",
+                    "summary": v_summary,
                     "detail": v_res,
                 })
             except Exception as ex:
+                executed_tools.append({
+                    "id": f"tc-{attached_hyp.id}",
+                    "tool": "verify_hypothesis",
+                    "target": f"Hypothesis #{attached_hyp.id}: {attached_hyp.title}"[:140],
+                    "status": "error",
+                    "summary": str(ex)[:240],
+                })
                 yield _sse("tool_result", {
                     "id": f"tc-{attached_hyp.id}",
                     "status": "error",
@@ -1172,21 +1222,30 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
             if tool_notes:
                 augmented_msgs.append({"role": "system", "content": "\n".join(tool_notes)})
 
-            max_rounds = 6
+            max_rounds = 12 if is_autonomous else 8
+            max_attempts = 4
             last_err = ""
             succeeded = False
 
+            def _is_non_retryable(err_msg: str) -> bool:
+                low = err_msg.lower()
+                return any(tok in low for tok in ("http 401", "http 403", "invalid_api_key", "not configured"))
+
             for _round in range(max_rounds):
                 step_res = None
-                for attempt in range(1, 3):
+                for attempt in range(1, max_attempts + 1):
                     try:
                         step_res = await call_llm_chat_step(augmented_msgs, system_prompt, project_id=pid)
+                        last_err = ""
                         break
                     except Exception as ex:
                         last_err = str(ex)
-                        if attempt < 2:
-                            yield _sse("retry", {"attempt": attempt, "max_attempts": 2, "reason": last_err})
-                            await asyncio.sleep(1.0)
+                        if attempt < max_attempts and not _is_non_retryable(last_err):
+                            delay = min(8.0, 1.5 * (2 ** (attempt - 1)))
+                            yield _sse("retry", {"attempt": attempt, "max_attempts": max_attempts, "reason": last_err})
+                            await asyncio.sleep(delay)
+                        else:
+                            break
                 if step_res is None:
                     break
 
@@ -1201,16 +1260,29 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
                         tc_id = tc["id"]
                         tc_name = tc["name"]
                         tc_args = tc["arguments"]
+                        tc_target = json.dumps(tc_args)[:140]
                         yield _sse("tool_call", {
                             "id": tc_id,
                             "tool": tc_name,
-                            "target": json.dumps(tc_args)[:140],
+                            "target": tc_target,
                         })
-                        t_out = await execute_chat_tool(s, pid, tc_name, tc_args)
+                        try:
+                            t_out = await execute_chat_tool(s, pid, tc_name, tc_args)
+                        except Exception as tool_ex:
+                            t_out = {"ok": False, "summary": f"Tool execution error: {tool_ex}", "data": {}}
+                        tc_status = "ok" if t_out.get("ok") else "error"
+                        tc_summary = str(t_out.get("summary", ""))
+                        executed_tools.append({
+                            "id": tc_id,
+                            "tool": tc_name,
+                            "target": tc_target,
+                            "status": tc_status,
+                            "summary": tc_summary[:240],
+                        })
                         yield _sse("tool_result", {
                             "id": tc_id,
-                            "status": "ok" if t_out.get("ok") else "error",
-                            "summary": t_out.get("summary", ""),
+                            "status": tc_status,
+                            "summary": tc_summary,
                             "detail": t_out.get("data"),
                         })
                         augmented_msgs.append({
@@ -1263,38 +1335,26 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
                     last_err = str(ex)
 
             if not succeeded:
-                yield _sse("error", {"error": last_err or "LLM tool loop failed", "retryable": True})
+                err_msg = last_err or "LLM tool loop failed"
+                partial_reply = "".join(full_reply_parts).strip()
+                err_note = f"\n\n> **Agent Error:** {err_msg}" if partial_reply else f"> **Agent Error:** {err_msg}"
+                _persist_agent_turn(reply_override=(partial_reply + err_note))
+                yield _sse("error", {
+                    "error": err_msg,
+                    "retryable": not _is_non_retryable(err_msg),
+                    "session_id": active_session_id,
+                })
                 return
 
         latency_ms = int((_time.monotonic() - t_start) * 1000)
-        final_text = "".join(full_reply_parts).strip()
-        thinking_text = "".join(full_thinking_parts).strip()
-        persisted_body = (
-            f"<!--THINKING-->{thinking_text}<!--/THINKING-->\n{final_text}"
-            if thinking_text
-            else final_text
-        )
-        if final_text:
-            with get_session_direct() as db_s:
-                msg = ChatMessage(project_id=pid, session_id=active_session_id, role="agent", content=persisted_body[:8000])
-                db_s.add(msg)
-                db_s.commit()
-                db_s.refresh(msg)
-                yield _sse("done", {
-                    "message_id": msg.id,
-                    "session_id": active_session_id,
-                    "provider": prov,
-                    "model": model or "heuristic",
-                    "latency_ms": latency_ms,
-                })
-        else:
-            yield _sse("done", {
-                "message_id": None,
-                "session_id": active_session_id,
-                "provider": prov,
-                "model": model or "heuristic",
-                "latency_ms": latency_ms,
-            })
+        msg_id = _persist_agent_turn()
+        yield _sse("done", {
+            "message_id": msg_id,
+            "session_id": active_session_id,
+            "provider": prov,
+            "model": model or "heuristic",
+            "latency_ms": latency_ms,
+        })
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

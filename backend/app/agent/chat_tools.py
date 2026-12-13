@@ -56,7 +56,7 @@ async def call_llm_chat_step(
     if provider == "none" or not key:
         return {"type": "none", "text": "", "thinking": ""}
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=120.0) as client:
         if provider in ("openai", "openrouter", "custom"):
             if provider == "openai":
                 url = "https://api.openai.com/v1/chat/completions"
@@ -88,6 +88,13 @@ async def call_llm_chat_step(
             data = resp.json()
             msg = data["choices"][0]["message"]
             thinking = msg.get("reasoning_content") or msg.get("reasoning") or ""
+            raw_content = msg.get("content") or ""
+            if isinstance(raw_content, str) and "<think>" in raw_content:
+                import re as _re
+                embedded = _re.findall(r"<think>([\s\S]*?)</think>", raw_content)
+                if embedded:
+                    thinking = (thinking + "\n" if thinking else "") + "\n".join(embedded)
+                    raw_content = _re.sub(r"<think>[\s\S]*?</think>\s*", "", raw_content)
             tcalls = msg.get("tool_calls") or []
             if tcalls:
                 parsed_calls = []
@@ -111,7 +118,7 @@ async def call_llm_chat_step(
                 }
             return {
                 "type": "final",
-                "text": msg.get("content") or "",
+                "text": raw_content,
                 "thinking": thinking,
             }
 

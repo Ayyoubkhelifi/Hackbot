@@ -535,3 +535,59 @@ def test_chat_tools_executor_and_agentic_loop(client: TestClient):
         assert "event: tool_result" in r.text
         assert "event: thinking" in r.text
         assert "Checked project endpoints" in r.text
+
+
+def test_list_hypotheses_filters_and_chat_persistence_on_error(client):
+    """list_hypotheses handles 'open'/'all' aliases; chat persists thinking/tools even on error."""
+    import asyncio
+    from unittest.mock import patch
+    from backend.app.db.session import get_db_session
+    from backend.app.db.models import Hypothesis
+    from backend.app.agent.chat_tools import execute_chat_tool
+
+    pid = _make_project(client, "bose-hyp-test")
+    with get_db_session() as s:
+        s.add(Hypothesis(project_id=pid, title="IDOR in basket", category="IDOR", status="hypothesis", rationale="test"))
+        s.add(Hypothesis(project_id=pid, title="XSS in search", category="XSS", status="testing", rationale="test"))
+        s.commit()
+
+        res_all = asyncio.run(execute_chat_tool(s, pid, "list_hypotheses", {"status": "all"}))
+        assert res_all["ok"] is True and len(res_all["data"]) == 2
+
+        res_open = asyncio.run(execute_chat_tool(s, pid, "list_hypotheses", {"status": "open"}))
+        assert res_open["ok"] is True and len(res_open["data"]) == 2
+
+        res_none = asyncio.run(execute_chat_tool(s, pid, "list_hypotheses", {"status": "confirmed"}))
+        assert res_none["ok"] is True and len(res_none["data"]) == 0
+        assert "total in project: 2" in res_none["summary"]
+
+    # Simulate tool call followed by transient LLM failure -> should retry and still persist partial turn
+    step_calls = {"n": 0}
+
+    async def flaky_step(msgs, sys_p, project_id):
+        step_calls["n"] += 1
+        if step_calls["n"] == 1:
+            return {
+                "type": "tool_calls",
+                "thinking": "Listing hypotheses first.",
+                "calls": [{"id": "tc-h1", "name": "list_hypotheses", "arguments": {"status": "open"}}],
+                "assistant_msg": {"role": "assistant", "content": "", "tool_calls": [{"id": "tc-h1", "type": "function", "function": {"name": "list_hypotheses", "arguments": "{\"status\":\"open\"}"}}]},
+            }
+        raise RuntimeError("openrouter HTTP 503: upstream timeout")
+
+    with (
+        patch("backend.app.agent.llm.get_configured_provider", return_value=("openrouter", "sk-test", "deepseek/deepseek-r1")),
+        patch("backend.app.agent.chat_tools.call_llm_chat_step", side_effect=flaky_step),
+    ):
+        r = client.post(f"/projects/{pid}/chat/stream", json={"message": "List and test hypotheses"})
+        assert r.status_code == 200
+        assert "event: retry" in r.text
+        assert "event: error" in r.text
+
+    chat_rows = client.get(f"/projects/{pid}/chat").json()
+    agent_msgs = [m for m in chat_rows if m.get("role") == "agent"]
+    assert len(agent_msgs) == 1
+    body = agent_msgs[0]["content"]
+    assert "<!--THINKING-->Listing hypotheses first.<!--/THINKING-->" in body
+    assert "<!--TOOLS-->" in body and "list_hypotheses" in body
+    assert "Agent Error:" in body

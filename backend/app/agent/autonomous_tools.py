@@ -69,10 +69,21 @@ AUTONOMOUS_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_hypotheses",
-            "description": "List recorded vulnerability hypotheses/findings.",
+            "description": (
+                "List recorded vulnerability hypotheses/findings in this project. "
+                "Omit 'status' to list all hypotheses. Valid statuses: hypothesis, testing, "
+                "confirmed, inconclusive, rejected, needs-evidence."
+            ),
             "parameters": {
                 "type": "object",
-                "properties": {"status": {"type": "string"}},
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "description": "Optional status filter: hypothesis, testing, confirmed, inconclusive, rejected, needs-evidence, or 'open'/'all'.",
+                    },
+                    "query": {"type": "string", "description": "Optional substring filter on title, category, or rationale."},
+                    "limit": {"type": "integer", "description": "Max items to return (default 30, max 100)."},
+                },
             },
         },
     },
@@ -281,13 +292,61 @@ async def execute_autonomous_tool(
         return {"ok": True, "summary": f"Found {len(items)} endpoint(s)", "data": items}
 
     if name == "list_hypotheses":
-        st_f = str(args.get("status") or "").strip().lower()
+        st_raw = str(args.get("status") or "").strip().lower()
+        q = str(args.get("query") or "").strip().lower()
+        limit = max(1, min(int(args.get("limit") or 30), 100))
         hyps = session.exec(select(Hypothesis).where(Hypothesis.project_id == project_id)).all()
-        items = [
-            {"id": h.id, "title": h.title, "category": h.category, "status": h.status, "poe_level": h.poe_level, "endpoint_id": h.endpoint_id, "rationale": (h.rationale or "")[:400]}
-            for h in hyps if not st_f or h.status.lower() == st_f
-        ]
-        return {"ok": True, "summary": f"Found {len(items)} hypothesis/hypotheses", "data": items[:40]}
+
+        counts_by_status: dict[str, int] = {}
+        for h in hyps:
+            st_key = (h.status or "hypothesis").lower()
+            counts_by_status[st_key] = counts_by_status.get(st_key, 0) + 1
+
+        open_statuses = {"hypothesis", "testing", "needs-evidence", "inconclusive"}
+        ignore_filter = st_raw in ("", "all", "any", "*", "none", "null", "undefined")
+
+        items = []
+        for h in hyps:
+            h_status = (h.status or "").lower()
+            if not ignore_filter:
+                if st_raw in ("open", "pending", "unverified", "active", "new", "todo"):
+                    if h_status not in open_statuses:
+                        continue
+                elif h_status != st_raw:
+                    continue
+            if q:
+                hay = f"{h.title} {h.category} {h.rationale or ''}".lower()
+                if q not in hay:
+                    continue
+            items.append({
+                "id": h.id,
+                "title": h.title,
+                "category": h.category,
+                "status": h.status,
+                "poe_level": h.poe_level,
+                "endpoint_id": h.endpoint_id,
+                "rationale": (h.rationale or "")[:240],
+            })
+
+        breakdown = ", ".join(f"{k}: {v}" for k, v in sorted(counts_by_status.items()))
+        if len(items) == 0 and len(hyps) > 0:
+            summary = (
+                f"Found 0 hypotheses matching status='{st_raw}'"
+                + (f" query='{q}'" if q else "")
+                + f" (total in project: {len(hyps)} — {breakdown}). "
+                "Call list_hypotheses without status or with a valid status."
+            )
+        else:
+            summary = (
+                f"Found {len(items)} hypothesis/hypotheses"
+                + (f" (total in project: {len(hyps)} — {breakdown})" if hyps else "")
+            )
+        return {
+            "ok": True,
+            "summary": summary,
+            "data": items[:limit],
+            "meta": {"total_in_project": len(hyps), "matched": len(items), "counts_by_status": counts_by_status},
+        }
 
     if name == "get_traffic":
         q = str(args.get("query") or "").strip().lower()

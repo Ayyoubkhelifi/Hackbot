@@ -56,10 +56,41 @@ interface ChatItem {
   meta?: { provider?: string; model?: string; latency_ms?: number };
 }
 
-function splitPersistedThinking(raw: string): { thinking: string; content: string } {
-  const m = (raw || "").match(/^<!--THINKING-->([\s\S]*?)<!--\/THINKING-->\s*/);
-  if (!m) return { thinking: "", content: raw || "" };
-  return { thinking: m[1].trim(), content: raw.slice(m[0].length) };
+function parsePersistedMessage(raw: string): { thinking: string; tools: ToolCallItem[]; content: string } {
+  let text = raw || "";
+  let thinking = "";
+  let tools: ToolCallItem[] = [];
+
+  const tm = text.match(/^<!--THINKING-->([\s\S]*?)<!--\/THINKING-->\s*/);
+  if (tm) {
+    thinking = tm[1].trim();
+    text = text.slice(tm[0].length);
+  } else if (text.startsWith("<!--THINKING-->")) {
+    // Handle legacy truncated rows that lacked closing tag
+    thinking = text.slice("<!--THINKING-->".length).trim();
+    text = "";
+  }
+
+  const toolsM = text.match(/^<!--TOOLS-->([\s\S]*?)<!--\/TOOLS-->\s*/);
+  if (toolsM) {
+    try {
+      const parsed = JSON.parse(toolsM[1]);
+      if (Array.isArray(parsed)) {
+        tools = parsed.map((tc: any, idx: number) => ({
+          id: String(tc.id || `tc-${idx}`),
+          tool: String(tc.tool || "tool"),
+          target: String(tc.target || ""),
+          status: tc.status === "ok" ? "ok" : "error",
+          summary: tc.summary ? String(tc.summary) : undefined,
+        }));
+      }
+    } catch {
+      // ignore malformed tools JSON
+    }
+    text = text.slice(toolsM[0].length);
+  }
+
+  return { thinking, tools, content: text };
 }
 
 export function LiveAgentRoom({ pid }: { pid: number }) {
@@ -126,12 +157,13 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
       const rows = await api.getChat(pid, sessionId, 150);
       setMessages(
         (rows || []).map((r: any) => {
-          const parsed = splitPersistedThinking(r.content || "");
+          const parsed = parsePersistedMessage(r.content || "");
           return {
             id: `db-${r.id}`,
             role: r.role === "user" ? "user" : "assistant",
             content: parsed.content,
             thinking: parsed.thinking,
+            tools: parsed.tools.length > 0 ? parsed.tools : undefined,
           };
         })
       );
@@ -294,9 +326,14 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
     }
   };
 
-  const sendChatMessage = async (overrideText?: string, isRetryPayload?: any) => {
+  const isRetryableErrorMsg = (msg: string): boolean => {
+    const low = (msg || "").toLowerCase();
+    return !["http 401", "http 403", "http 400", "not configured", "missing api key"].some((t) => low.includes(t));
+  };
+
+  const sendChatMessage = async (overrideText?: string, isRetryPayload?: any, autoReplayAttempt = 0) => {
     const text = (isRetryPayload?.message ?? overrideText ?? input).trim();
-    if (!text || streaming) return;
+    if (!text || (streaming && autoReplayAttempt === 0 && !isRetryPayload)) return;
 
     const payload = isRetryPayload || {
       message: text,
@@ -332,6 +369,9 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
     setStreaming(true);
     const controller = new AbortController();
     abortRef.current = controller;
+    let resolvedSessionId = payload.session_id ?? activeSessionId;
+    let streamErr: { message: string; retryable: boolean } | null = null;
+    let scheduledAutoReplay = false;
 
     try {
       const resp = await fetch(api.chatStreamUrl(pid), {
@@ -347,12 +387,11 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
-      let resolvedSessionId = activeSessionId;
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buf += decoder.decode(value, { stream: true });
+        buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
         const frames = buf.split("\n\n");
         buf = frames.pop() || "";
 
@@ -413,9 +452,13 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
               )
             );
           } else if (evName === "error") {
+            if (obj.session_id) resolvedSessionId = obj.session_id;
+            const errMsg = obj.error || "Stream failed";
+            const canRetry = obj.retryable !== false && isRetryableErrorMsg(errMsg);
+            streamErr = { message: errMsg, retryable: canRetry };
             setMessages((prev) =>
               prev.map((m) =>
-                m.id === assistantId ? { ...m, streaming: false, isThinking: false, error: obj.error || "Stream failed" } : m
+                m.id === assistantId ? { ...m, streaming: false, isThinking: false, error: errMsg } : m
               )
             );
           } else if (evName === "done") {
@@ -441,21 +484,61 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
         setSessions(r.items || []);
         if (resolvedSessionId) setActiveSessionId(resolvedSessionId);
       }).catch(() => {});
+
+      const maxAutoReplays = agentMode === "autonomous" ? 3 : 1;
+      if (streamErr && streamErr.retryable && autoReplayAttempt < maxAutoReplays && !controller.signal.aborted) {
+        const nextAttempt = autoReplayAttempt + 1;
+        const delayMs = Math.min(8000, 2000 * nextAttempt);
+        scheduledAutoReplay = true;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? { ...m, streaming: true, error: undefined, retryStatus: `Auto-replaying after error (${nextAttempt}/${maxAutoReplays})…` }
+              : m
+          )
+        );
+        await new Promise((res) => setTimeout(res, delayMs));
+        if (!controller.signal.aborted) {
+          await sendChatMessage(undefined, { ...payload, retry: true, session_id: resolvedSessionId ?? payload.session_id }, nextAttempt);
+          return;
+        }
+      }
     } catch (ex: any) {
       if (ex?.name === "AbortError") {
         setMessages((prev) =>
           prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, isThinking: false, content: m.content + "\n\n*[Stopped by operator]*" } : m))
         );
       } else {
+        const errMsg = ex?.message || String(ex);
+        const maxAutoReplays = agentMode === "autonomous" ? 3 : 1;
+        if (isRetryableErrorMsg(errMsg) && autoReplayAttempt < maxAutoReplays && !controller.signal.aborted) {
+          const nextAttempt = autoReplayAttempt + 1;
+          const delayMs = Math.min(8000, 2000 * nextAttempt);
+          scheduledAutoReplay = true;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? { ...m, streaming: true, error: undefined, retryStatus: `Connection lost — auto-replaying (${nextAttempt}/${maxAutoReplays})…` }
+                : m
+            )
+          );
+          await new Promise((res) => setTimeout(res, delayMs));
+          if (!controller.signal.aborted) {
+            await sendChatMessage(undefined, { ...payload, retry: true, session_id: resolvedSessionId ?? payload.session_id }, nextAttempt);
+            return;
+          }
+        }
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === assistantId ? { ...m, streaming: false, isThinking: false, error: ex?.message || String(ex) } : m
+            m.id === assistantId ? { ...m, streaming: false, isThinking: false, error: errMsg } : m
           )
         );
       }
     } finally {
-      setStreaming(false);
-      abortRef.current = null;
+      if (!scheduledAutoReplay) {
+        setStreaming(false);
+        abortRef.current = null;
+      }
     }
   };
 
