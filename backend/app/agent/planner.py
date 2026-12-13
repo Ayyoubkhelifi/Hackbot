@@ -54,7 +54,7 @@ async def run_worker_intent(
     mode: str = "autonomous",
     run_id: str = "",
     worker_name: str = "worker-1",
-    max_turns: int = 8,
+    max_turns: int = 16,
 ) -> dict[str, Any]:
     """Execute one claimed intent node via a multi-turn ReAct tool-calling loop."""
     fail_guard = FailLoopDetector(threshold=3)
@@ -67,8 +67,8 @@ async def run_worker_intent(
     sys_prompt = (
         f"You are {worker_name}, an autonomous security testing worker for project #{project_id}.\n"
         f"Scope: {scope_str}.\n"
-        "Use your tools (list_endpoints, get_traffic, http_request, ab_differential_test, "
-        "browser_navigate_capture, run_skill, run_scanner, search_worker_traces, add_fact, "
+        "Use your tools (list_endpoints, list_hypotheses, get_traffic, http_request, ab_differential_test, "
+        "refresh_auth, browser_navigate_capture, browser_interact, run_skill, run_scanner, search_worker_traces, add_fact, "
         "record_finding, record_coverage) to thoroughly test your assigned intent.\n"
         "Adapt payloads when blocked or redirected. Record concrete facts, findings with verbatim "
         "POE quotes + exchange_id, and coverage outcomes before finishing."

@@ -162,13 +162,88 @@ async def call_llm_chat_step(
             return {"type": "final", "text": text, "thinking": thinking}
 
         else:
-            # Gemini fallback: use stream_llm_chat (or direct text)
-            from backend.app.agent.llm import stream_llm_chat
-            out_txt = []
-            out_think = []
-            async for item in stream_llm_chat(messages, system_prompt, project_id=project_id, max_tokens=max_tokens):
-                if item.get("kind") == "thinking":
-                    out_think.append(item.get("text", ""))
-                else:
-                    out_txt.append(item.get("text", ""))
-            return {"type": "final", "text": "".join(out_txt), "thinking": "".join(out_think)}
+            # Native Gemini generateContent with functionDeclarations
+            m = model or _default_model_for("gemini")
+
+            def _clean_gemini_schema(node: Any) -> Any:
+                if isinstance(node, dict):
+                    return {
+                        k: _clean_gemini_schema(v)
+                        for k, v in node.items()
+                        if k not in ("additionalProperties", "$schema", "default")
+                    }
+                if isinstance(node, list):
+                    return [_clean_gemini_schema(x) for x in node]
+                return node
+
+            gem_decls = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "parameters": _clean_gemini_schema(t["function"].get("parameters") or {"type": "object", "properties": {}}),
+                }
+                for t in CHAT_TOOL_SCHEMAS
+            ]
+
+            gem_contents: list[dict[str, Any]] = []
+            for m_item in messages:
+                role = m_item.get("role")
+                if role == "user":
+                    gem_contents.append({"role": "user", "parts": [{"text": str(m_item.get("content") or "")}]})
+                elif role == "assistant":
+                    if isinstance(m_item.get("_gemini_parts"), list):
+                        gem_contents.append({"role": "model", "parts": m_item["_gemini_parts"]})
+                    else:
+                        gem_contents.append({"role": "model", "parts": [{"text": str(m_item.get("content") or "")}]})
+                elif role == "tool":
+                    raw_c = m_item.get("content") or "{}"
+                    try:
+                        parsed_c = json.loads(raw_c) if isinstance(raw_c, str) else raw_c
+                    except Exception:
+                        parsed_c = {"output": str(raw_c)}
+                    if not isinstance(parsed_c, dict):
+                        parsed_c = {"output": parsed_c}
+                    fn_resp = {
+                        "functionResponse": {
+                            "name": str(m_item.get("name") or "tool"),
+                            "response": parsed_c,
+                        }
+                    }
+                    if gem_contents and gem_contents[-1]["role"] == "user" and any("functionResponse" in p for p in gem_contents[-1]["parts"]):
+                        gem_contents[-1]["parts"].append(fn_resp)
+                    else:
+                        gem_contents.append({"role": "user", "parts": [fn_resp]})
+
+            gem_url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={key}"
+            gem_payload: dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": gem_contents,
+                "tools": [{"functionDeclarations": gem_decls}],
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": max_tokens},
+            }
+            resp = await client.post(gem_url, headers={"Content-Type": "application/json"}, json=gem_payload)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"gemini HTTP {resp.status_code}: {resp.text[:300]}")
+            gdata = resp.json()
+            cands = gdata.get("candidates") or []
+            parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+            think_parts = [p.get("text", "") for p in parts if p.get("thought") and p.get("text")]
+            text_parts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+            fn_calls = [p["functionCall"] for p in parts if isinstance(p.get("functionCall"), dict)]
+            thinking = "\n".join(think_parts)
+            if fn_calls:
+                parsed_calls = [
+                    {
+                        "id": f"gem-tc-{idx + 1}",
+                        "name": fc.get("name") or "",
+                        "arguments": fc.get("args") if isinstance(fc.get("args"), dict) else {},
+                    }
+                    for idx, fc in enumerate(fn_calls)
+                ]
+                return {
+                    "type": "tool_calls",
+                    "calls": parsed_calls,
+                    "assistant_msg": {"role": "assistant", "content": "\n".join(text_parts), "_gemini_parts": parts},
+                    "thinking": thinking,
+                }
+            return {"type": "final", "text": "\n".join(text_parts), "thinking": thinking}

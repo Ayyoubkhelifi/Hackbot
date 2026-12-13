@@ -49,6 +49,7 @@ from backend.app.scope.engine import evaluate_scope
 from backend.app.skills.runner import run_skill as execute_yaml_skill
 
 _ALLOWED_SCANNERS = frozenset({"nuclei", "httpx", "ffuf", "subfinder", "katana", "dalfox", "sqlmap", "nmap", "curl"})
+_ROLE_AUTH_CACHE: dict[tuple[int, str], dict[str, str]] = {}
 
 AUTONOMOUS_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -114,7 +115,7 @@ AUTONOMOUS_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "http_request",
-            "description": "Send a live scope-enforced, rate-limited HTTP request and return status, headers, body, and exchange_id.",
+            "description": "Send a live scope-enforced, rate-limited HTTP request and return status, headers, body, and exchange_id. Optionally pass 'role' to auto-inject & auto-refresh LoginMacro auth headers.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -122,8 +123,24 @@ AUTONOMOUS_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "method": {"type": "string"},
                     "headers": {"type": "object"},
                     "body": {"type": "string"},
+                    "role": {"type": "string", "description": "Optional RoleCredential label to auto-inject/refresh LoginMacro auth headers."},
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "refresh_auth",
+            "description": "List configured auth roles/login macros or execute a LoginMacro to obtain/refresh live auth headers for a role (or a role_a/role_b pair).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string", "description": "RoleCredential label (omit to list configured roles & macros)."},
+                    "role_b": {"type": "string", "description": "Optional second role label for A/B differential headers."},
+                    "macro_id": {"type": "integer", "description": "Optional LoginMacro ID (defaults to project's first macro)."},
+                },
             },
         },
     },
@@ -153,6 +170,32 @@ AUTONOMOUS_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_interact",
+            "description": (
+                "Run multi-step interactive Chromium actions (fill, click, press, evaluate, wait, "
+                "wait_for_selector, navigate, post_message) or run DOM XSS / postMessage exploitation probes "
+                "on a scope-checked URL."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "mode": {"type": "string", "description": "'actions' (default), 'probe_xss', or 'probe_postmessage'."},
+                    "actions": {
+                        "type": "array",
+                        "description": "List of action dicts for mode='actions': {type: 'fill'|'click'|'press'|'evaluate'|'wait'|'wait_for_selector'|'navigate'|'post_message', selector?, value?, key?, script?, ms?, url?, message?}",
+                        "items": {"type": "object"},
+                    },
+                    "payload_js": {"type": "string", "description": "Optional postMessage payload for mode='probe_postmessage'."},
+                    "headers": {"type": "object"},
+                },
                 "required": ["url"],
             },
         },
@@ -379,14 +422,79 @@ async def execute_autonomous_tool(
         hits = search_worker_traces(session, project_id, str(args.get("query") or ""), limit=int(args.get("limit") or 15))
         return {"ok": True, "summary": f"Found {len(hits)} trace event(s)", "data": hits}
 
+    if name == "refresh_auth":
+        from backend.app.auth import resolve_role_headers, run_macro
+        from backend.app.db.models import LoginMacro, RoleCredential
+
+        role = str(args.get("role") or "").strip()
+        role_b = str(args.get("role_b") or "").strip()
+        macro_id = int(args.get("macro_id") or 0)
+        if not role:
+            creds = session.exec(select(RoleCredential).where(RoleCredential.project_id == project_id)).all()
+            macros = session.exec(select(LoginMacro).where(LoginMacro.project_id == project_id)).all()
+            return {
+                "ok": True,
+                "summary": f"Found {len(creds)} role credential(s) and {len(macros)} login macro(s)",
+                "data": {
+                    "roles": [{"id": c.id, "label": c.label, "username": c.username} for c in creds],
+                    "macros": [{"id": m.id, "name": m.name} for m in macros],
+                },
+            }
+        if role_b:
+            res = await resolve_role_headers(session, project_id, role, role_b, macro_id=macro_id)
+            if res.get("A", {}).get("ok"):
+                _ROLE_AUTH_CACHE[(project_id, role)] = dict(res["A"].get("headers") or {})
+            if res.get("B", {}).get("ok"):
+                _ROLE_AUTH_CACHE[(project_id, role_b)] = dict(res["B"].get("headers") or {})
+            return {
+                "ok": bool(res.get("ok")),
+                "summary": f"Resolved auth headers for '{role}' & '{role_b}': {'ok' if res.get('ok') else res.get('error', 'partial')}",
+                "data": res,
+            }
+        macro = session.get(LoginMacro, macro_id) if macro_id else None
+        if not macro:
+            macro = session.exec(select(LoginMacro).where(LoginMacro.project_id == project_id)).first()
+        if not macro:
+            return {"ok": False, "summary": "no-login-macro-configured", "data": {}}
+        res = await run_macro(session, project_id, macro.id, role)
+        if res.get("ok"):
+            _ROLE_AUTH_CACHE[(project_id, role)] = dict(res.get("headers") or {})
+            return {"ok": True, "summary": f"Refreshed auth headers for role '{role}'", "data": res}
+        return {"ok": False, "summary": str(res.get("error") or "auth refresh failed"), "data": res}
+
     if name == "http_request":
         url = str(args.get("url") or "").strip()
         if not url:
             return {"ok": False, "summary": "url is required", "data": {}}
         method = str(args.get("method") or "GET").upper()
-        headers = args.get("headers") if isinstance(args.get("headers"), dict) else None
+        explicit_headers = dict(args.get("headers")) if isinstance(args.get("headers"), dict) else {}
         body = str(args.get("body") or "")
-        res = await safe_replay_request(project_id=project_id, url=url, method=method, headers=headers, body=body)
+        role = str(args.get("role") or "").strip()
+
+        async def _get_role_hdrs(force_refresh: bool = False) -> dict[str, str]:
+            if not role:
+                return {}
+            if not force_refresh and (project_id, role) in _ROLE_AUTH_CACHE:
+                return dict(_ROLE_AUTH_CACHE[(project_id, role)])
+            from backend.app.auth import run_macro
+            from backend.app.db.models import LoginMacro
+            macro = session.exec(select(LoginMacro).where(LoginMacro.project_id == project_id)).first()
+            if not macro:
+                return {}
+            mres = await run_macro(session, project_id, macro.id, role)
+            if mres.get("ok"):
+                hdrs = dict(mres.get("headers") or {})
+                _ROLE_AUTH_CACHE[(project_id, role)] = hdrs
+                return hdrs
+            return {}
+
+        merged_headers = {**(await _get_role_hdrs(force_refresh=False)), **explicit_headers}
+        res = await safe_replay_request(project_id=project_id, url=url, method=method, headers=merged_headers or None, body=body)
+        if res.get("allowed") and role and int(res.get("status_code") or 0) in (401, 403):
+            refreshed = await _get_role_hdrs(force_refresh=True)
+            if refreshed:
+                merged_headers = {**refreshed, **explicit_headers}
+                res = await safe_replay_request(project_id=project_id, url=url, method=method, headers=merged_headers or None, body=body)
         if not res.get("allowed"):
             return {"ok": False, "summary": res.get("error", "blocked by scope/egress"), "data": res}
         safe_body = sanitize_for_llm(str(res.get("response_body") or "")[:3000], source=url)
@@ -423,6 +531,39 @@ async def execute_autonomous_tool(
             res = await asyncio.to_thread(capture, url)
             res["dom_excerpt"] = sanitize_for_llm(res.get("dom_excerpt", ""), source=url)["content"]
             return {"ok": not res.get("error"), "summary": f"Browser captured {url} (HTTP {res.get('status_code')})", "data": res}
+        except Exception as ex:
+            return {"ok": False, "summary": str(ex), "data": {}}
+
+    if name == "browser_interact":
+        url = str(args.get("url") or "").strip()
+        if not url:
+            return {"ok": False, "summary": "url is required", "data": {}}
+        decision, rule = evaluate_scope(session, project_id, url)
+        if decision != "allowed":
+            return {"ok": False, "summary": f"Blocked by scope: {rule}", "data": {}}
+        lock = browser_takeover.status(project_id)
+        if lock.get("held_by_operator"):
+            return {"ok": False, "summary": "Browser held by operator take-over lock", "data": lock}
+        b_mode = str(args.get("mode") or "actions").strip().lower()
+        headers = args.get("headers") if isinstance(args.get("headers"), dict) else None
+        try:
+            from backend.app.integrations import browser_harness
+
+            if b_mode == "probe_xss":
+                res = await asyncio.to_thread(browser_harness.probe_xss, url, headers=headers)
+            elif b_mode == "probe_postmessage":
+                payload_js = str(args.get("payload_js") or '{"type":"hackbot","xss":"<img src=x onerror=1>"}')
+                res = await asyncio.to_thread(browser_harness.probe_postmessage, url, payload_js=payload_js)
+            else:
+                actions = args.get("actions") if isinstance(args.get("actions"), list) else []
+                res = await asyncio.to_thread(browser_harness.run_actions, url, actions=actions, headers=headers)
+
+            if isinstance(res, dict):
+                if res.get("dom_excerpt"):
+                    res["dom_excerpt"] = sanitize_for_llm(str(res["dom_excerpt"]), source=url)["content"]
+                if res.get("error"):
+                    return {"ok": False, "summary": f"Browser {b_mode} error: {res.get('error')}", "data": res}
+            return {"ok": True, "summary": f"Browser {b_mode} completed on {url}", "data": res}
         except Exception as ex:
             return {"ok": False, "summary": str(ex), "data": {}}
 

@@ -1092,7 +1092,7 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
         f"Scope rules: {', '.join(f'{r.rule_type}:{r.pattern}' for r in scope_rules[:10]) or 'none'}.\n"
         f"Mapped surface: {eps_count} endpoints ({ep_preview or 'none yet'}), {len(hyps_all)} hypotheses "
         f"({sum(1 for h in hyps_all if h.status == 'confirmed')} confirmed).\n"
-        "You HAVE real tools available: list_endpoints, list_hypotheses, get_traffic, http_request, create_hypothesis, verify_poe, record_coverage.\n"
+        "You HAVE real tools available: list_endpoints, list_hypotheses, get_traffic, http_request (supports optional 'role' with auto-refresh), ab_differential_test, refresh_auth, browser_navigate_capture, browser_interact, run_skill, run_scanner, create_hypothesis, record_finding, verify_poe, record_coverage.\n"
         "ALWAYS use your tools to inspect project data and send live scope-enforced HTTP requests when investigating or proving a bug. "
         "Never claim you lack network/project access; use http_request and list_endpoints/get_traffic directly. "
         "Never fabricate HTTP responses or mark a finding confirmed without real tool evidence."
@@ -1218,12 +1218,13 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
                 await asyncio.sleep(0.01)
         else:
             from backend.app.agent.chat_tools import call_llm_chat_step, execute_chat_tool
+            from backend.app.agent.exploration import compact_context_messages
 
             augmented_msgs: list[dict[str, Any]] = list(llm_messages)
             if tool_notes:
                 augmented_msgs.append({"role": "system", "content": "\n".join(tool_notes)})
 
-            max_rounds = 12 if is_autonomous else 8
+            max_rounds = 24 if is_autonomous else 10
             max_attempts = 4
             last_err = ""
             succeeded = False
@@ -1233,6 +1234,7 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
                 return any(tok in low for tok in ("http 401", "http 403", "invalid_api_key", "not configured"))
 
             for _round in range(max_rounds):
+                augmented_msgs = compact_context_messages(augmented_msgs, max_chars=28000, keep_recent=8)
                 step_res = None
                 for attempt in range(1, max_attempts + 1):
                     try:

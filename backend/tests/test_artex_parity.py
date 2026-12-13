@@ -591,3 +591,48 @@ def test_list_hypotheses_filters_and_chat_persistence_on_error(client):
     assert "<!--THINKING-->Listing hypotheses first.<!--/THINKING-->" in body
     assert "<!--TOOLS-->" in body and "list_hypotheses" in body
     assert "Agent Error:" in body
+
+
+def test_gemini_native_tool_calling_refresh_auth_and_browser_interact(client):
+    """Gemini provider uses native functionDeclarations; refresh_auth and browser_interact enforce scope."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.app.db.session import get_db_session
+    from backend.app.agent.chat_tools import call_llm_chat_step, execute_chat_tool
+
+    pid = _make_project(client, "gem-auth-browser")
+
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "Checking endpoints first."},
+                        {"functionCall": {"name": "list_endpoints", "args": {"limit": 10}}},
+                    ]
+                }
+            }
+        ]
+    }
+    fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=False)
+    fake_client.post = AsyncMock(return_value=fake_resp)
+
+    with (
+        patch("backend.app.agent.llm.get_configured_provider", return_value=("gemini", "gem-key", "gemini-2.5-flash")),
+        patch("httpx.AsyncClient", return_value=fake_client),
+    ):
+        step = asyncio.run(call_llm_chat_step([{"role": "user", "content": "Hunt"}], "sys", project_id=pid))
+        assert step["type"] == "tool_calls"
+        assert step["calls"][0]["name"] == "list_endpoints"
+        assert "Checking endpoints first." in step["thinking"]
+
+    with get_db_session() as s:
+        ra = asyncio.run(execute_chat_tool(s, pid, "refresh_auth", {}))
+        assert ra["ok"] is True and "roles" in ra["data"]
+
+        bi_oob = asyncio.run(execute_chat_tool(s, pid, "browser_interact", {"url": "https://evil-outside.com/"}))
+        assert bi_oob["ok"] is False and "scope" in bi_oob["summary"].lower()
