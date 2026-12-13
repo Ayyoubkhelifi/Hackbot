@@ -57,6 +57,9 @@ def _migrate_playbook_columns() -> None:
         "fingerprint": "VARCHAR DEFAULT ''",
         "poe_level": "VARCHAR DEFAULT 'none'",
         "retest_status": "VARCHAR DEFAULT ''",
+        "verification_status": "VARCHAR DEFAULT 'not_assessed'",
+        "verification_note": "VARCHAR DEFAULT ''",
+        "verification_run_id": "INTEGER",
     })
     _add_columns("chatmessage", {"session_id": "INTEGER"})
 

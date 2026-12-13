@@ -288,41 +288,58 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
 
   const handleNewChat = async () => {
     if (streaming) return;
+    const tempId = -Date.now();
+    const optimistic = { id: tempId, title: "New chat", message_count: 0, preview: "" };
+    setSessions((prev) => [optimistic, ...prev]);
+    setActiveSessionId(tempId);
+    setMessages([]);
+    setInput("");
     try {
       const created = await api.createChatSession(pid, "New chat");
-      setSessions((prev) => [created, ...prev]);
-      setActiveSessionId(created.id);
-      setMessages([]);
-      setInput("");
+      setSessions((prev) => prev.map((s) => (s.id === tempId ? created : s)));
+      setActiveSessionId((curr) => (curr === tempId ? created.id : curr));
     } catch {
-      setActiveSessionId(null);
-      setMessages([]);
+      setSessions((prev) => prev.filter((s) => s.id !== tempId));
+      setActiveSessionId((curr) => (curr === tempId ? null : curr));
     }
   };
 
   const handleSelectSession = async (sid: number) => {
     if (streaming || sid === activeSessionId) return;
     setActiveSessionId(sid);
+    if (sid < 0) {
+      setMessages([]);
+      return;
+    }
     await loadSessionMessages(sid);
   };
 
   const handleDeleteSession = async (e: any, sid: number) => {
+    e.preventDefault();
     e.stopPropagation();
-    try {
-      await api.deleteChatSession(pid, sid);
-      const remaining = sessions.filter((s) => s.id !== sid);
-      setSessions(remaining);
-      if (activeSessionId === sid) {
-        if (remaining.length > 0) {
-          setActiveSessionId(remaining[0].id);
-          await loadSessionMessages(remaining[0].id);
+    const prevSessions = sessions;
+    const remaining = prevSessions.filter((s) => s.id !== sid);
+    setSessions(remaining);
+    if (activeSessionId === sid) {
+      if (remaining.length > 0) {
+        const nextId = remaining[0].id;
+        setActiveSessionId(nextId);
+        if (nextId > 0) {
+          loadSessionMessages(nextId);
         } else {
-          setActiveSessionId(null);
           setMessages([]);
         }
+      } else {
+        setActiveSessionId(null);
+        setMessages([]);
       }
+    }
+    if (sid < 0) return;
+    try {
+      await api.deleteChatSession(pid, sid);
     } catch {
-      // ignore
+      // Revert if backend delete failed
+      await refreshSessions();
     }
   };
 
@@ -337,7 +354,7 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
 
     const payload = isRetryPayload || {
       message: text,
-      session_id: activeSessionId,
+      session_id: activeSessionId && activeSessionId > 0 ? activeSessionId : null,
       hypothesis_id: attachedHyp?.id ?? null,
       endpoint_id: attachedEp?.id ?? null,
       action: attachedHyp && /verify|retest|prove/i.test(text) ? "verify" : "chat",
@@ -406,7 +423,13 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
           let obj: any;
           try { obj = JSON.parse(dataLine); } catch { continue; }
 
-          if (evName === "thinking") {
+          if (evName === "session") {
+            if (obj.session_id) {
+              resolvedSessionId = obj.session_id;
+              setActiveSessionId(obj.session_id);
+              api.listChatSessions(pid).then((r) => setSessions(r.items || [])).catch(() => {});
+            }
+          } else if (evName === "thinking") {
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId

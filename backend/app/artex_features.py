@@ -1104,6 +1104,7 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
     async def event_generator():
         import time as _time
         t_start = _time.monotonic()
+        yield _sse("session", {"session_id": active_session_id, "title": chat_sess.title})
         tool_notes: list[str] = []
         full_reply_parts: list[str] = []
         full_thinking_parts: list[str] = []

@@ -116,6 +116,10 @@ class Hypothesis(SQLModel, table=True):
     fingerprint: str = ""
     poe_level: str = "none"  # none | weak | strong | verified
     retest_status: str = ""  # "" | still_reproducible | fixed | cannot_confirm
+    # Machine verification (ARTEX S1 parity): independent from human triage status.
+    verification_status: str = "not_assessed"  # not_assessed | verified | unverified | blocked | false_positive
+    verification_note: str = ""
+    verification_run_id: Optional[int] = None
     updated_at: datetime = Field(default_factory=_now)
 
 
@@ -511,6 +515,63 @@ class LLMCallRecord(SQLModel, table=True):
     cost_usd: float = 0.0
     error_detail: str = ""
     created_at: datetime = Field(default_factory=_now)
+
+
+class VerificationRun(SQLModel, table=True):
+    """A real, network-active vulnerability verification attempt.
+
+    Every class-specific verifier (XSS render proof, SQLi differential, IDOR
+    multi-role replay, subdomain takeover DNS/fingerprint, OOB blind checks,
+    memory-corruption crash oracle, postMessage harness, ...) writes one row so
+    the verdict, probes, exchanges and evidence quotes are auditable and
+    replayable. The verdict is deterministic; the LLM never upgrades it.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    hypothesis_id: Optional[int] = Field(default=None, foreign_key="hypothesis.id")
+    endpoint_id: Optional[int] = Field(default=None, foreign_key="endpoint.id")
+    vuln_class: str = ""
+    target_url: str = ""
+    method: str = "GET"
+    engine: str = "hackbot-verifier-v2"
+    verdict: str = "inconclusive"  # confirmed | rejected | inconclusive | blocked
+    confidence: str = "low"  # high | medium | low
+    poe_level: int = 0  # 0-4 (L3+ required for a verified finding)
+    reason: str = ""
+    checks_json: str = "[]"
+    exchange_ids_json: str = "[]"
+    evidence_json: str = "[]"  # verbatim quotes / DOM excerpts / callback records
+    oob_token: str = ""
+    duration_ms: int = 0
+    error: str = ""
+    created_at: datetime = Field(default_factory=_now)
+    finished_at: Optional[datetime] = None
+
+
+class OOBToken(SQLModel, table=True):
+    """Out-of-band interaction token (SSRF/XXE/RCE/blind) with durable callbacks."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    token: str = Field(index=True, unique=True)
+    project_id: int = Field(foreign_key="project.id")
+    hypothesis_id: Optional[int] = Field(default=None, foreign_key="hypothesis.id")
+    note: str = ""
+    callbacks_json: str = "[]"
+    confirmed: bool = False
+    issued_at: datetime = Field(default_factory=_now)
+    expires_at: Optional[datetime] = None
+
+
+class Capability(SQLModel, table=True):
+    """Capability ledger: what the runtime can actually execute right now."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: Optional[int] = Field(default=None, foreign_key="project.id")
+    key: str = ""  # browser | dnspython | nuclei | docker | oob_public
+    status: str = "unknown"  # available | limited | unavailable | unknown
+    detail: str = ""
+    updated_at: datetime = Field(default_factory=_now)
 
 
 class TrafficRewriteRule(SQLModel, table=True):
