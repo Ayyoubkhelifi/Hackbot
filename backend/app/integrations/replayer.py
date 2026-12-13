@@ -12,7 +12,7 @@ import httpx
 from sqlmodel import Session, select
 
 from backend.app.audit.service import log as audit_log
-from backend.app.db.models import Asset, Endpoint, Exchange
+from backend.app.db.models import Asset, Endpoint, Exchange, ScopeRule
 from backend.app.db.session import get_db_session
 from backend.app.evidence.redaction import redact_text
 from backend.app.scope.engine import evaluate_scope, normalize_path_template, normalize_url, validate_redirect_chain

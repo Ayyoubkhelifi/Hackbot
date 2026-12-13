@@ -1067,18 +1067,21 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
 
     scope_rules = s.exec(select(ScopeRule).where(ScopeRule.project_id == pid)).all()
     hyps_all = s.exec(select(Hypothesis).where(Hypothesis.project_id == pid)).all()
-    eps_count = len(
-        s.exec(
-            select(Endpoint).join(Asset, Endpoint.asset_id == Asset.id).where(Asset.project_id == pid)
-        ).all()
-    )
+    eps_rows = s.exec(
+        select(Endpoint, Asset).join(Asset, Endpoint.asset_id == Asset.id).where(Asset.project_id == pid)
+    ).all()
+    eps_count = len(eps_rows)
+    ep_preview = ", ".join(f"{e.method} {a.scheme}://{a.host}{e.path_template}" for e, a in eps_rows[:8])
 
     system_prompt = (
-        f"You are HackBot, an offensive security testing assistant for project '{proj.name}' (#{pid}).\n"
+        f"You are HackBot, an autonomous offensive security agent inside project '{proj.name}' (#{pid}).\n"
         f"Scope rules: {', '.join(f'{r.rule_type}:{r.pattern}' for r in scope_rules[:10]) or 'none'}.\n"
-        f"Current state: {eps_count} endpoints mapped, {len(hyps_all)} hypotheses "
+        f"Mapped surface: {eps_count} endpoints ({ep_preview or 'none yet'}), {len(hyps_all)} hypotheses "
         f"({sum(1 for h in hyps_all if h.status == 'confirmed')} confirmed).\n"
-        "Be concise, technical, and actionable. Never fabricate HTTP responses or claim a finding is confirmed without evidence."
+        "You HAVE real tools available: list_endpoints, list_hypotheses, get_traffic, http_request, create_hypothesis, verify_poe, record_coverage.\n"
+        "ALWAYS use your tools to inspect project data and send live scope-enforced HTTP requests when investigating or proving a bug. "
+        "Never claim you lack network/project access; use http_request and list_endpoints/get_traffic directly. "
+        "Never fabricate HTTP responses or mark a finding confirmed without real tool evidence."
     )
 
     def _sse(event_name: str, data_obj: dict[str, Any]) -> str:
@@ -1163,14 +1166,86 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
                 yield _sse("delta", {"text": chunk})
                 await asyncio.sleep(0.01)
         else:
-            augmented_msgs = list(llm_messages)
+            from backend.app.agent.chat_tools import call_llm_chat_step, execute_chat_tool
+
+            augmented_msgs: list[dict[str, Any]] = list(llm_messages)
             if tool_notes:
                 augmented_msgs.append({"role": "system", "content": "\n".join(tool_notes)})
 
-            max_attempts = 2
+            max_rounds = 6
             last_err = ""
             succeeded = False
-            for attempt in range(1, max_attempts + 1):
+
+            for _round in range(max_rounds):
+                step_res = None
+                for attempt in range(1, 3):
+                    try:
+                        step_res = await call_llm_chat_step(augmented_msgs, system_prompt, project_id=pid)
+                        break
+                    except Exception as ex:
+                        last_err = str(ex)
+                        if attempt < 2:
+                            yield _sse("retry", {"attempt": attempt, "max_attempts": 2, "reason": last_err})
+                            await asyncio.sleep(1.0)
+                if step_res is None:
+                    break
+
+                if step_res.get("thinking"):
+                    t_txt = step_res["thinking"]
+                    full_thinking_parts.append(t_txt)
+                    yield _sse("thinking", {"text": t_txt})
+
+                if step_res.get("type") == "tool_calls":
+                    augmented_msgs.append(step_res["assistant_msg"])
+                    for tc in step_res["calls"]:
+                        tc_id = tc["id"]
+                        tc_name = tc["name"]
+                        tc_args = tc["arguments"]
+                        yield _sse("tool_call", {
+                            "id": tc_id,
+                            "tool": tc_name,
+                            "target": json.dumps(tc_args)[:140],
+                        })
+                        t_out = await execute_chat_tool(s, pid, tc_name, tc_args)
+                        yield _sse("tool_result", {
+                            "id": tc_id,
+                            "status": "ok" if t_out.get("ok") else "error",
+                            "summary": t_out.get("summary", ""),
+                            "detail": t_out.get("data"),
+                        })
+                        augmented_msgs.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": tc_name,
+                            "content": json.dumps(t_out)[:6000],
+                        })
+                    continue
+
+                # Final answer
+                final_answer = step_res.get("text") or ""
+                # Strip any <think>...</think> if provider embedded them in text
+                import re as _re
+                think_matches = _re.findall(r"<think>([\s\S]*?)</think>", final_answer)
+                if think_matches:
+                    for tm in think_matches:
+                        full_thinking_parts.append(tm)
+                        yield _sse("thinking", {"text": tm})
+                    final_answer = _re.sub(r"<think>[\s\S]*?</think>\s*", "", final_answer)
+
+                for i in range(0, len(final_answer), 40):
+                    chunk = final_answer[i : i + 40]
+                    full_reply_parts.append(chunk)
+                    yield _sse("delta", {"text": chunk})
+                    await asyncio.sleep(0.008)
+                succeeded = True
+                break
+
+            if not succeeded and not last_err:
+                # Tool rounds exhausted cleanly; synthesize final answer from gathered tool results
+                augmented_msgs.append({
+                    "role": "user",
+                    "content": "Summarize your investigation findings and verdict clearly based on the tool outputs above.",
+                })
                 try:
                     async for item in stream_llm_chat(augmented_msgs, system_prompt, project_id=pid):
                         kind = item.get("kind", "delta")
@@ -1184,14 +1259,11 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
                             full_reply_parts.append(txt)
                             yield _sse("delta", {"text": txt})
                     succeeded = True
-                    break
                 except Exception as ex:
                     last_err = str(ex)
-                    if attempt < max_attempts:
-                        yield _sse("retry", {"attempt": attempt, "max_attempts": max_attempts, "reason": last_err})
-                        await asyncio.sleep(1.0)
+
             if not succeeded:
-                yield _sse("error", {"error": last_err or "LLM stream failed", "retryable": True})
+                yield _sse("error", {"error": last_err or "LLM tool loop failed", "retryable": True})
                 return
 
         latency_ms = int((_time.monotonic() - t_start) * 1000)

@@ -420,10 +420,11 @@ def test_interactive_chat_stream_and_clear(client: TestClient):
     s2 = client.post(f"/projects/{pid}/chats", json={"title": "IDOR Check"}).json()
     assert s1["id"] != s2["id"]
 
-    r = client.post(
-        f"/projects/{pid}/chat/stream",
-        json={"message": "Verify this hypothesis", "session_id": s1["id"], "hypothesis_id": h["id"], "action": "verify"},
-    )
+    with patch("backend.app.agent.llm.get_configured_provider", return_value=("none", "", "")):
+        r = client.post(
+            f"/projects/{pid}/chat/stream",
+            json={"message": "Verify this hypothesis", "session_id": s1["id"], "hypothesis_id": h["id"], "action": "verify"},
+        )
     assert r.status_code == 200
     body = r.text
     assert "event: thinking" in body
@@ -473,3 +474,64 @@ def test_agent_mode_persistence_and_autonomous_zero_interference(client: TestCli
         lres = client.post(f"/projects/{pid}/agent/launch", json={"mode": "autonomous"})
         assert lres.status_code == 200
         assert lres.json()["mode"] == "autonomous"
+
+
+def test_chat_tools_executor_and_agentic_loop(client: TestClient):
+    import asyncio
+    from backend.app.agent.chat_tools import execute_chat_tool
+    from backend.tests.conftest import make_unit_session
+    from backend.app.db.models import Project, ScopeRule
+
+    s = make_unit_session()
+    p = Project(name="tool-proj", scope_confirmed=True)
+    s.add(p)
+    s.commit()
+    s.refresh(p)
+    s.add(ScopeRule(project_id=p.id, pattern="https://example.com/*", rule_type="allow"))
+    s.commit()
+
+    # Create hypothesis via tool
+    res_h = asyncio.run(execute_chat_tool(s, p.id, "create_hypothesis", {
+        "title": "IDOR on /api/profile",
+        "category": "IDOR",
+        "rationale": "Testing",
+    }))
+    assert res_h["ok"] is True
+
+    res_l = asyncio.run(execute_chat_tool(s, p.id, "list_hypotheses", {}))
+    assert res_l["ok"] is True and len(res_l["data"]) == 1
+
+    # Out-of-scope http_request must be blocked
+    res_oob = asyncio.run(execute_chat_tool(s, p.id, "http_request", {"url": "https://evil-outside.com/test"}))
+    assert res_oob["ok"] is False
+    assert "out-of-scope" in res_oob["summary"].lower()
+
+    # Multi-step tool loop via /chat/stream
+    pid = _make_project(client, "loop-proj")
+    calls_made = {"n": 0}
+
+    async def fake_step(msgs, sys_p, project_id):
+        calls_made["n"] += 1
+        if calls_made["n"] == 1:
+            return {
+                "type": "tool_calls",
+                "thinking": "Checking mapped endpoints first.",
+                "calls": [{"id": "tc-1", "name": "list_endpoints", "arguments": {}}],
+                "assistant_msg": {"role": "assistant", "content": "", "tool_calls": [{"id": "tc-1", "type": "function", "function": {"name": "list_endpoints", "arguments": "{}"}}]},
+            }
+        return {
+            "type": "final",
+            "thinking": "Synthesizing results.",
+            "text": "Checked project endpoints via tool_call and completed analysis.",
+        }
+
+    with (
+        patch("backend.app.agent.llm.get_configured_provider", return_value=("openrouter", "sk-test", "deepseek/deepseek-r1")),
+        patch("backend.app.agent.chat_tools.call_llm_chat_step", side_effect=fake_step),
+    ):
+        r = client.post(f"/projects/{pid}/chat/stream", json={"message": "Find a bug"})
+        assert r.status_code == 200
+        assert "event: tool_call" in r.text
+        assert "event: tool_result" in r.text
+        assert "event: thinking" in r.text
+        assert "Checked project endpoints" in r.text

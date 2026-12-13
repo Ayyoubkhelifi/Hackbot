@@ -966,105 +966,130 @@ class AgentOrchestrator:
             await self._emit_thought(state, f"Formulated {len(created_hyps)} playbook hypotheses.")
             await self._wait_if_paused(state)
 
-            # ------------------------------------------------------------------
-            # Phase 2.2: Deep Iterative LLM Discovery (Hidden & Complex Bugs)
-            # ------------------------------------------------------------------
-            deep_hyps = await self._deep_llm_discovery(state, provider, surface_observations)
-            if deep_hyps:
-                await self._emit_thought(state, f"Deep LLM analysis uncovered {len(deep_hyps)} additional complex bug hypotheses.")
-            await self._wait_if_paused(state)
-
-            # ------------------------------------------------------------------
-            # Phase 2.5: Multi-Vector Vulnerability Chaining Synthesis
-            # ------------------------------------------------------------------
-            await self._synthesize_attack_chains(state, provider)
-            await self._wait_if_paused(state)
-
-            # ------------------------------------------------------------------
-            # Phase 3: Prioritized Test Planning & Human Approval Gates
-            # ------------------------------------------------------------------
-            state.status = "testing"
-            state.active_step = 3
-            await event_bus.publish(state.project_id, "status_change", {"status": "testing"})
-
-            with get_db_session() as s:
-                active_hyps = s.exec(select(Hypothesis).where(
-                    Hypothesis.project_id == state.project_id,
-                    Hypothesis.status == "hypothesis"
-                )).all()
-
-                # Rank hypotheses so Attack Chains and high-risk classes are evaluated first
-                ranked_hyps: list[tuple[float, Hypothesis]] = []
-                for h in active_hyps:
-                    vc = s.get(VulnClass, h.vuln_class_id) if h.vuln_class_id else None
-                    risk = vc.risk_level if vc else ("high" if h.category == "Attack Chain" else "medium")
-                    sc, _ = score_priority(
-                        relevance=1.0,
-                        evidence_gap=1.0,
-                        impact_potential=1.0 if (risk in ("high", "critical") or h.category == "Attack Chain") else 0.75,
-                    )
-                    ranked_hyps.append((sc, h))
-                ranked_hyps.sort(key=lambda item: item[0], reverse=True)
-                ordered_hyps = [h for _, h in ranked_hyps[: max(1, state.max_steps)]]
-
-            for idx, h in enumerate(ordered_hyps, start=1):
-                if state.status == "stopped":
-                    break
-                state.active_step = 3 + idx
-                await self._wait_if_paused(state)
-                with get_db_session() as s:
-                    vc = s.get(VulnClass, h.vuln_class_id) if h.vuln_class_id else None
-                    ep = s.get(Endpoint, h.endpoint_id) if h.endpoint_id else None
-                    tier = vc.tier if vc else 2
-                    risk = vc.risk_level if vc else ("high" if h.category == "Attack Chain" else "medium")
-
-                score, explanation = score_priority(
-                    relevance=1.0, evidence_gap=1.0, impact_potential=1.0 if risk in ("high", "critical") else 0.8
+            if provider != "none" and state.mode == "autonomous":
+                state.status = "testing"
+                state.active_step = 3
+                await event_bus.publish(state.project_id, "status_change", {"status": "testing"})
+                await self._emit_thought(
+                    state,
+                    f"Autonomous mode active ({provider.upper()}): launching closed-loop Planner–Worker engine (zero human interference)...",
                 )
-                await self._emit_thought(state, f"Evaluating hypothesis #{h.id} ({idx}/{len(ordered_hyps)}): '{h.title}'. Priority score={score:.2f} ({explanation})")
+                from backend.app.agent.planner import run_closed_loop_planner
 
-                # If Tier 1 or 2 in supervised mode, trigger human approval gate
-                if state.mode != "autonomous" and tier in (1, 2) and risk in ("medium", "high", "critical"):
-                    approval_id = f"appr-{uuid.uuid4().hex[:6]}"
-                    approval_data = {
-                        "id": approval_id,
-                        "hypothesis_id": h.id,
-                        "title": h.title,
-                        "tier": f"Tier {tier}",
-                        "risk": risk,
-                        "action": f"Execute state-verifying probe on {ep.method if ep else 'GET'} {ep.path_template if ep else '/'}",
-                        "target_url": f"{primary_target.rstrip('/')}{ep.path_template if ep else '/'}",
-                    }
-                    state.pending_approval = approval_data
-                    state.status = "waiting_approval"
-                    state.approval_future = asyncio.get_running_loop().create_future()
-
-                    await event_bus.publish(state.project_id, "approval_required", approval_data)
-                    await self._emit_thought(state, f"Approval required for Tier {tier} action ({risk} risk). Waiting for researcher sign-off in terminal...")
-
-                    # Wait for researcher approval or cancellation (timeout 120s)
-                    try:
-                        decision = await asyncio.wait_for(state.approval_future, timeout=120.0)
-                        if not decision.get("approved"):
-                            await self._emit_thought(state, f"Test for hypothesis #{h.id} denied by researcher. Skipping.")
-                            continue
-                        await self._emit_thought(state, f"Action approved by researcher (rationale: {decision.get('rationale', 'Authorized')}). Executing probe...")
-                    except asyncio.TimeoutError:
-                        await self._emit_thought(state, "Approval timed out after 120s. Proceeding to next hypothesis without active probe.")
-                        continue
-
-                # --------------------------------------------------------------
-                # Phase 4: Execute Scope-Checked Verification & Self-Verdict
-                # --------------------------------------------------------------
-                vres = await self.verify_hypothesis_with_agent(
-                    h.id,
-                    auto_confirm=(state.mode == "autonomous"),
-                    primary_target=primary_target,
+                planner_summary = await run_closed_loop_planner(
+                    state,
+                    primary_target,
+                    max_rounds=min(4, max(2, state.max_steps // 2)),
+                    concurrency=2,
                 )
                 await self._emit_thought(
                     state,
-                    f"Verification complete for #{h.id}: verdict={vres.get('verdict', '?').upper()} -> status={vres.get('status', '?')} ({vres.get('reason', '')[:140]})",
+                    (
+                        f"Closed-loop planner finished: rounds={planner_summary.get('rounds', 0)}, "
+                        f"intents_completed={planner_summary.get('intents_completed', 0)}, "
+                        f"goal_met={planner_summary.get('goal_met', False)}."
+                    ),
                 )
+            else:
+                # ------------------------------------------------------------------
+                # Phase 2.2: Deep Iterative LLM Discovery (Hidden & Complex Bugs)
+                # ------------------------------------------------------------------
+                deep_hyps = await self._deep_llm_discovery(state, provider, surface_observations)
+                if deep_hyps:
+                    await self._emit_thought(state, f"Deep LLM analysis uncovered {len(deep_hyps)} additional complex bug hypotheses.")
+                await self._wait_if_paused(state)
+
+                # ------------------------------------------------------------------
+                # Phase 2.5: Multi-Vector Vulnerability Chaining Synthesis
+                # ------------------------------------------------------------------
+                await self._synthesize_attack_chains(state, provider)
+                await self._wait_if_paused(state)
+
+                # ------------------------------------------------------------------
+                # Phase 3: Prioritized Test Planning & Human Approval Gates
+                # ------------------------------------------------------------------
+                state.status = "testing"
+                state.active_step = 3
+                await event_bus.publish(state.project_id, "status_change", {"status": "testing"})
+
+                with get_db_session() as s:
+                    active_hyps = s.exec(select(Hypothesis).where(
+                        Hypothesis.project_id == state.project_id,
+                        Hypothesis.status == "hypothesis"
+                    )).all()
+
+                    # Rank hypotheses so Attack Chains and high-risk classes are evaluated first
+                    ranked_hyps: list[tuple[float, Hypothesis]] = []
+                    for h in active_hyps:
+                        vc = s.get(VulnClass, h.vuln_class_id) if h.vuln_class_id else None
+                        risk = vc.risk_level if vc else ("high" if h.category == "Attack Chain" else "medium")
+                        sc, _ = score_priority(
+                            relevance=1.0,
+                            evidence_gap=1.0,
+                            impact_potential=1.0 if (risk in ("high", "critical") or h.category == "Attack Chain") else 0.75,
+                        )
+                        ranked_hyps.append((sc, h))
+                    ranked_hyps.sort(key=lambda item: item[0], reverse=True)
+                    ordered_hyps = [h for _, h in ranked_hyps[: max(1, state.max_steps)]]
+
+                for idx, h in enumerate(ordered_hyps, start=1):
+                    if state.status == "stopped":
+                        break
+                    state.active_step = 3 + idx
+                    await self._wait_if_paused(state)
+                    with get_db_session() as s:
+                        vc = s.get(VulnClass, h.vuln_class_id) if h.vuln_class_id else None
+                        ep = s.get(Endpoint, h.endpoint_id) if h.endpoint_id else None
+                        tier = vc.tier if vc else 2
+                        risk = vc.risk_level if vc else ("high" if h.category == "Attack Chain" else "medium")
+
+                    score, explanation = score_priority(
+                        relevance=1.0, evidence_gap=1.0, impact_potential=1.0 if risk in ("high", "critical") else 0.8
+                    )
+                    await self._emit_thought(state, f"Evaluating hypothesis #{h.id} ({idx}/{len(ordered_hyps)}): '{h.title}'. Priority score={score:.2f} ({explanation})")
+
+                    # If Tier 1 or 2 in supervised mode, trigger human approval gate
+                    if state.mode != "autonomous" and tier in (1, 2) and risk in ("medium", "high", "critical"):
+                        approval_id = f"appr-{uuid.uuid4().hex[:6]}"
+                        approval_data = {
+                            "id": approval_id,
+                            "hypothesis_id": h.id,
+                            "title": h.title,
+                            "tier": f"Tier {tier}",
+                            "risk": risk,
+                            "action": f"Execute state-verifying probe on {ep.method if ep else 'GET'} {ep.path_template if ep else '/'}",
+                            "target_url": f"{primary_target.rstrip('/')}{ep.path_template if ep else '/'}",
+                        }
+                        state.pending_approval = approval_data
+                        state.status = "waiting_approval"
+                        state.approval_future = asyncio.get_running_loop().create_future()
+
+                        await event_bus.publish(state.project_id, "approval_required", approval_data)
+                        await self._emit_thought(state, f"Approval required for Tier {tier} action ({risk} risk). Waiting for researcher sign-off in terminal...")
+
+                        # Wait for researcher approval or cancellation (timeout 120s)
+                        try:
+                            decision = await asyncio.wait_for(state.approval_future, timeout=120.0)
+                            if not decision.get("approved"):
+                                await self._emit_thought(state, f"Test for hypothesis #{h.id} denied by researcher. Skipping.")
+                                continue
+                            await self._emit_thought(state, f"Action approved by researcher (rationale: {decision.get('rationale', 'Authorized')}). Executing probe...")
+                        except asyncio.TimeoutError:
+                            await self._emit_thought(state, "Approval timed out after 120s. Proceeding to next hypothesis without active probe.")
+                            continue
+
+                    # --------------------------------------------------------------
+                    # Phase 4: Execute Scope-Checked Verification & Self-Verdict
+                    # --------------------------------------------------------------
+                    vres = await self.verify_hypothesis_with_agent(
+                        h.id,
+                        auto_confirm=(state.mode == "autonomous"),
+                        primary_target=primary_target,
+                    )
+                    await self._emit_thought(
+                        state,
+                        f"Verification complete for #{h.id}: verdict={vres.get('verdict', '?').upper()} -> status={vres.get('status', '?')} ({vres.get('reason', '')[:140]})",
+                    )
 
             # ------------------------------------------------------------------
             # Phase 5: Synthesis & Wrap-up
