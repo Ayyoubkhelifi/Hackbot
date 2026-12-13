@@ -18,6 +18,7 @@ import { ProjectsPortal } from "./pages/ProjectsPortal";
 import { ProjectStepperWizard } from "./components/ProjectStepperWizard";
 import { PageHeader } from "./components/PageHeader";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { CommandPalette } from "./components/CommandPalette";
 import { GlobalSettings } from "./pages/GlobalSettings";
 import { VulnClasses } from "./pages/VulnClasses";
 import { LiveAgentRoom } from "./pages/LiveAgentRoom";
@@ -105,6 +106,18 @@ export default function App() {
   const [confirmedFindingsCount, setConfirmedFindingsCount] = useState<number>(0);
   const [surfaceRunId, setSurfaceRunId] = useState<string | undefined>(undefined);
   const [health, setHealth] = useState<"checking" | "ok" | "down">("checking");
+  const [cmdOpen, setCmdOpen] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const refreshProjects = async () => {
     try {
@@ -201,11 +214,25 @@ export default function App() {
 
         <div className="spacer" />
 
+        <button type="button" className="cmdk-trigger" onClick={() => setCmdOpen(true)}>
+          <span>Quick jump…</span>
+          <span className="cmdk-kbd">Ctrl K</span>
+        </button>
+
         <span className={`health ${health === "checking" ? "" : health}`} role="status">
           <span className="dot" />
           {health === "checking" ? "SYNC…" : health === "ok" ? "ONLINE" : "OFFLINE"}
         </span>
       </header>
+
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        projects={projectsList}
+        onSelectProject={(id) => openProject(id)}
+        onSelectTab={(tab) => openTab(tab)}
+        onSelectGlobal={(v) => setView(v)}
+      />
 
       <div className="app-body">
         <aside className="sidebar" aria-label="Main navigation">

@@ -82,7 +82,7 @@ export function ScopePage({ pid }: { pid: number }) {
             placeholder="https://target.com/api/* or *.target.com"
             style={{ flex: 1, minWidth: 240 }}
           />
-          <button type="submit" disabled={!pattern.trim()}>
+          <button type="submit" className="primary" disabled={!pattern.trim()}>
             <Plus size={13} /> Add rule
           </button>
         </form>

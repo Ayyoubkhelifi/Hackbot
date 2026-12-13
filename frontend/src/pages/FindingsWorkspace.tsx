@@ -172,13 +172,44 @@ export function FindingsWorkspace({
     }
   };
 
+  const criticalCount = hypotheses.filter((h) => extractSeverity(h) === "critical").length;
+  const highCount = hypotheses.filter((h) => extractSeverity(h) === "high").length;
+  const medCount = hypotheses.filter((h) => !["critical", "high"].includes(extractSeverity(h))).length;
+  const totalCount = Math.max(1, hypotheses.length);
+
   return (
     <div className="page">
       <PageHeader
         eyebrow="Findings"
-        title="Vulnerability findings"
-        subtitle="Triage hypotheses, inspect evidence, and promote verified findings."
+        title="Vulnerability Findings"
+        subtitle="Triage hypotheses, verify verbatim Proof-of-Exploit quotes, retest fixes, and promote confirmed findings."
       />
+
+      {hypotheses.length > 0 && (
+        <div className="severity-bar-wrap">
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <span className="mono small" style={{ fontWeight: 600 }}>
+              {hypotheses.length} finding{hypotheses.length === 1 ? "" : "s"} · {confirmedList.length} confirmed
+            </span>
+            <div className="row" style={{ gap: 14 }}>
+              <span className="mono xs" style={{ color: "var(--crimson)" }}>{criticalCount} critical</span>
+              <span className="mono xs" style={{ color: "var(--amber)" }}>{highCount} high</span>
+              <span className="mono xs muted">{medCount} medium/low</span>
+            </div>
+          </div>
+          <div className="severity-bar-track">
+            {criticalCount > 0 && (
+              <div style={{ width: `${(criticalCount / totalCount) * 100}%`, background: "var(--crimson)" }} />
+            )}
+            {highCount > 0 && (
+              <div style={{ width: `${(highCount / totalCount) * 100}%`, background: "var(--amber)" }} />
+            )}
+            {medCount > 0 && (
+              <div style={{ width: `${(medCount / totalCount) * 100}%`, background: "var(--muted)" }} />
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="page-tabs">
         <button
@@ -251,22 +282,22 @@ export function FindingsWorkspace({
       </div>
 
       <div className="findings-layout">
-        {/* Finding list */}
-        <div className="tac-panel findings-list" style={{ padding: 10 }}>
-          <div className="section-head" style={{ padding: "0 2px 8px" }}>
+        {/* Finding list (P4ndora-style stacked rows) */}
+        <div className="list-stack findings-list">
+          <div style={{ padding: "10px 14px", borderBottom: "1px solid var(--border)", background: "var(--bg-base)" }}>
             <span className="tac-label">
-              {subTab === "confirmed" ? "Confirmed" : "Triage queue"} ({listToDisplay.length})
+              {subTab === "confirmed" ? "Confirmed" : "Queue"} ({listToDisplay.length})
             </span>
           </div>
 
           {listToDisplay.length === 0 ? (
-            <div className="empty" style={{ padding: 18 }}>
+            <div className="empty" style={{ border: "none", padding: 24 }}>
               {subTab === "confirmed"
                 ? "No confirmed findings yet. Verify a hypothesis to promote it."
                 : "No open hypotheses. Launch the agent to start testing."}
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div>
               {listToDisplay.map((h) => {
                 const isSelected = selectedHyp === h.id;
                 const sev = extractSeverity(h);
@@ -282,33 +313,33 @@ export function FindingsWorkspace({
                   <div
                     key={h.id}
                     onClick={() => setSelectedHyp(h.id)}
+                    className={`list-row${isSelected ? " selected" : ""}`}
                     style={{
-                      padding: "10px 11px",
-                      borderRadius: "var(--radius-md)",
-                      background: isSelected ? "var(--bg-hover)" : "var(--bg-void)",
-                      border: `1px solid ${isSelected ? "var(--border-crimson)" : "var(--border)"}`,
-                      borderLeft: `3px solid ${
-                        h.status === "confirmed"
-                          ? "var(--emerald)"
-                          : h.status === "rejected"
-                          ? "var(--crimson)"
-                          : isSelected
-                          ? "var(--crimson)"
-                          : "var(--border)"
-                      }`,
-                      cursor: "pointer",
-                      transition: "all 0.12s ease",
+                      display: "block",
+                      padding: "11px 14px",
+                      boxShadow: isSelected
+                        ? "inset 2px 0 0 var(--crimson)"
+                        : h.status === "confirmed"
+                        ? "inset 2px 0 0 var(--emerald)"
+                        : "none",
                     }}
                   >
-                    <div className="row" style={{ justifyContent: "space-between", marginBottom: 4, gap: 4 }}>
-                      <span className="mono xs muted">#{h.id} · {sev.toUpperCase()}</span>
+                    <div className="row" style={{ justifyContent: "space-between", marginBottom: 4, gap: 6 }}>
+                      <span className="mono xs muted">
+                        #{h.id} · <span style={{ color: sev === "critical" ? "var(--crimson)" : "var(--text-dim)" }}>{sev.toUpperCase()}</span>
+                      </span>
                       <span className={`badge ${statusBadge}`}>{h.status}</span>
                     </div>
                     <div style={{ fontWeight: 600, fontSize: 12.5, color: "var(--text)", lineHeight: 1.35 }}>
                       {h.title}
                     </div>
-                    <div className="xs muted" style={{ marginTop: 4 }}>
-                      {h.category || "General"}
+                    <div className="row" style={{ justifyContent: "space-between", marginTop: 4 }}>
+                      <span className="xs muted">{h.category || "General"}</span>
+                      {h.poe_level && h.poe_level !== "none" && (
+                        <span className="mono" style={{ fontSize: 9.5, color: h.poe_level === "verified" ? "var(--emerald)" : "var(--cyan)" }}>
+                          POE:{h.poe_level.toUpperCase()}
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -339,8 +370,8 @@ export function FindingsWorkspace({
                 </span>
               </div>
 
-              <div className="row" style={{ gap: 10, justifyContent: "space-between", flexWrap: "wrap" }}>
-                <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+              <div className="toolbar">
+                <div className="toolbar-group">
                   <span className="badge violet">
                     {checklist?.vuln_class || selectedHypObj?.category || "Vulnerability class"}
                   </span>
@@ -372,7 +403,7 @@ export function FindingsWorkspace({
                     </span>
                   )}
                 </div>
-                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                <div className="toolbar-group">
                   <button
                     type="button"
                     className="small"
@@ -411,20 +442,20 @@ export function FindingsWorkspace({
                   >
                     <Fingerprint size={12} /> Fingerprint
                   </button>
-                  <button type="button" className="small emerald" onClick={handleAutoVerify} disabled={busy}>
-                    <CheckCircle2 size={12} /> Auto-verify with AI
+                  <button type="button" className="small primary" onClick={handleAutoVerify} disabled={busy}>
+                    <CheckCircle2 size={12} /> Auto-verify
                   </button>
-                  <button type="button" className="small cyan" onClick={handleInvestigateMore} disabled={busy}>
-                    <Zap size={12} /> Investigate with AI
+                  <button type="button" className="small" onClick={handleInvestigateMore} disabled={busy}>
+                    <Zap size={12} /> Investigate
                   </button>
                 </div>
               </div>
 
-              <div className="row" style={{ gap: 8 }}>
+              <div className="toolbar" style={{ padding: "6px 10px" }}>
                 <input
                   type="text"
                   className="mono small"
-                  style={{ flex: 1 }}
+                  style={{ flex: 1, minWidth: 220 }}
                   value={poeQuote}
                   onChange={(e) => setPoeQuote(e.target.value)}
                   placeholder="Verbatim evidence quote to verify against bound HTTP exchange…"

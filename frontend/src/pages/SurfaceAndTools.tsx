@@ -389,7 +389,7 @@ export function SurfaceAndTools({
           />
 
           <div className="row" style={{ justifyContent: "space-between" }}>
-            <button type="button" onClick={handleImportTraffic} disabled={importLoading || !trafficPayload.trim()}>
+            <button type="button" className="primary" onClick={handleImportTraffic} disabled={importLoading || !trafficPayload.trim()}>
               <Upload size={13} /> {importLoading ? "Importing…" : `Import ${toolFormat.toUpperCase()}`}
             </button>
             {importStatus && <span className="mono small" style={{ color: "var(--emerald)" }}>{importStatus}</span>}
@@ -556,7 +556,7 @@ export function SurfaceAndTools({
                   onChange={(e) => setDiffUrl(e.target.value)}
                   placeholder="http://localhost:3000/api/orders/1"
                 />
-                <button type="button" onClick={runDiffReplay} disabled={diffBusy}>
+                <button type="button" className="primary" onClick={runDiffReplay} disabled={diffBusy}>
                   <GitCompare size={13} /> {diffBusy ? "Replaying…" : "Run A/B"}
                 </button>
               </div>

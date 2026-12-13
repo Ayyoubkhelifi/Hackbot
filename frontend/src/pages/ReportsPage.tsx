@@ -128,7 +128,7 @@ export function ReportsPage({ pid }: { pid: number }) {
             <option value="json">JSON</option>
           </select>
 
-          <button type="button" onClick={generateReport} disabled={reportBusy}>
+          <button type="button" className="primary" onClick={generateReport} disabled={reportBusy}>
             <FileText size={13} /> {reportBusy ? "Generating…" : "Generate report"}
           </button>
           <button type="button" className="ghost" onClick={copyReport} disabled={!reportText}>
@@ -222,7 +222,7 @@ export function ReportsPage({ pid }: { pid: number }) {
           </div>
 
           <div className="row" style={{ gap: 12 }}>
-            <button type="button" onClick={calculateCvss}>
+            <button type="button" className="primary" onClick={calculateCvss}>
               <Calculator size={13} /> Calculate score
             </button>
             {cvssResult && (

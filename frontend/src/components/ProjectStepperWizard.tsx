@@ -243,6 +243,7 @@ export function ProjectStepperWizard({
           <div className="row" style={{ justifyContent: "flex-end", marginTop: 20 }}>
             <button
               type="button"
+              className="primary"
               onClick={() => setCurrentStep(2)}
               disabled={!target.trim()}
               style={{ padding: "8px 20px" }}
@@ -286,7 +287,7 @@ export function ProjectStepperWizard({
             <button type="button" className="ghost" onClick={() => setCurrentStep(1)}>
               ← Back to Scope
             </button>
-            <button type="button" onClick={() => setCurrentStep(3)} style={{ padding: "8px 20px" }}>
+            <button type="button" className="primary" onClick={() => setCurrentStep(3)} style={{ padding: "8px 20px" }}>
               Next: Security Tools →
             </button>
           </div>

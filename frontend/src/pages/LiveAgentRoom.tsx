@@ -279,7 +279,7 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
             >
               <Square size={12} /> Stop
             </button>
-            <button type="button" className="small" onClick={handleLaunch} disabled={busyAction}>
+            <button type="button" className="small primary" onClick={handleLaunch} disabled={busyAction}>
               <Zap size={12} /> {isRunning ? "Re-launch" : "Launch agent"}
             </button>
           </>
@@ -461,20 +461,21 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
                     <div
                       key={evt.id || idx}
                       style={{
-                        margin: "5px 0",
-                        padding: "7px 11px",
-                        borderRadius: "var(--radius-md)",
-                        background: "rgba(139, 92, 246, 0.06)",
-                        borderLeft: "2px solid var(--violet)",
+                        margin: "4px 0",
+                        padding: "6px 10px",
+                        background: "var(--bg-panel)",
+                        border: "1px solid var(--border)",
+                        borderLeft: "2px solid var(--muted)",
+                        borderRadius: "var(--radius-sm)",
                       }}
                     >
                       <div className="row" style={{ justifyContent: "space-between", marginBottom: 2 }}>
-                        <span className="mono xs" style={{ color: "var(--violet)", fontWeight: 700 }}>
+                        <span className="mono xs dim" style={{ fontWeight: 600 }}>
                           {evt.data?.agent ? `${evt.data.agent.toUpperCase()} REASONING` : "REASONING"}
                         </span>
                         <span className="term-time">{time}</span>
                       </div>
-                      <div style={{ color: "#d8dee9", fontFamily: "var(--font-sans)", fontSize: 12.5, lineHeight: 1.5 }}>
+                      <div style={{ color: "var(--text)", fontFamily: "var(--font-sans)", fontSize: 12.5, lineHeight: 1.5 }}>
                         {evt.data?.thought}
                       </div>
                     </div>
@@ -486,12 +487,12 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
                     <div
                       key={evt.id || idx}
                       style={{
-                        margin: "6px 0",
-                        padding: "9px 12px",
-                        borderRadius: "var(--radius-md)",
-                        background: "linear-gradient(90deg, rgba(244, 63, 94, 0.1), rgba(139, 92, 246, 0.08))",
+                        margin: "5px 0",
+                        padding: "8px 11px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-panel)",
                         border: "1px solid var(--border-crimson)",
-                        borderLeft: "3px solid var(--crimson)",
+                        borderLeft: "2px solid var(--crimson)",
                       }}
                     >
                       <div className="row" style={{ justifyContent: "space-between", marginBottom: 3 }}>
@@ -616,7 +617,7 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
                 style={{ flex: 1, fontSize: 12 }}
                 disabled={sendingInstruction}
               />
-              <button type="submit" disabled={sendingInstruction || !operatorInput.trim()}>
+              <button type="submit" className="primary" disabled={sendingInstruction || !operatorInput.trim()}>
                 <Send size={13} /> {sendingInstruction ? "Sending" : "Send"}
               </button>
             </form>
