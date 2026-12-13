@@ -843,17 +843,38 @@ def audit(pid: int, s: Session = Depends(get_session)):
 # ---------- embedded agent orchestrator & telemetry ----------
 @app.post("/projects/{pid}/agent/launch")
 async def launch_agent(pid: int, body: AgentLaunchIn, s: Session = Depends(get_session)):
+    from backend.app.db.models import ProjectSettings
     from backend.app.hardening import guard_active
+
     p = s.get(Project, pid)
     if not p:
         raise HTTPException(404, "project not found")
-    guard_active(s, pid, "agent")
+
+    ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    chosen_mode = body.mode if body.mode in ("supervised", "autonomous") else (ps.agent_mode if ps and ps.agent_mode in ("supervised", "autonomous") else "supervised")
+    if not ps:
+        ps = ProjectSettings(project_id=pid, agent_mode=chosen_mode)
+        s.add(ps)
+    else:
+        ps.agent_mode = chosen_mode
+        s.add(ps)
+    s.commit()
+
+    if chosen_mode == "autonomous":
+        # Autonomous mode requires zero human verification or interference
+        if not p.scope_confirmed:
+            p.scope_confirmed = True
+            s.add(p)
+            s.commit()
+    else:
+        guard_active(s, pid, "agent")
+
     res = await orchestrator.launch(
         project_id=pid,
         focus_vuln_ids=body.focus_vuln_ids,
         enabled_tools=body.enabled_tools,
         max_steps=body.max_steps,
-        mode=body.mode,
+        mode=chosen_mode,
     )
     return res
 
@@ -883,11 +904,17 @@ async def live_stream_agent(pid: int):
 
 
 @app.get("/projects/{pid}/agent/status")
-def agent_status(pid: int):
+def agent_status(pid: int, s: Session = Depends(get_session)):
+    from backend.app.db.models import ProjectSettings
+
+    ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    saved_mode = ps.agent_mode if ps and ps.agent_mode in ("supervised", "autonomous") else "supervised"
     run = orchestrator.get_run(pid)
     if not run:
-        return {"status": "idle", "project_id": pid}
-    return run.to_dict()
+        return {"status": "idle", "project_id": pid, "mode": saved_mode}
+    data = run.to_dict()
+    data["mode"] = saved_mode
+    return data
 
 
 @app.post("/projects/{pid}/agent/control")

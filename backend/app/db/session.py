@@ -51,6 +51,7 @@ def _migrate_playbook_columns() -> None:
     _add_columns("projectsettings", {
         "disabled_recon_tools_json": "VARCHAR DEFAULT '[]'",
         "noise_profile": "VARCHAR DEFAULT 'balanced'",
+        "agent_mode": "VARCHAR DEFAULT 'supervised'",
     })
     _add_columns("hypothesis", {
         "fingerprint": "VARCHAR DEFAULT ''",

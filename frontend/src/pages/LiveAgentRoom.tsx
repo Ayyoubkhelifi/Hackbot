@@ -77,7 +77,32 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const [selectedExchange, setSelectedExchange] = useState<any>(null);
   const [scopeConfirmed, setScopeConfirmed] = useState<boolean>(true);
-  const [agentMode, setAgentMode] = useState<"supervised" | "autonomous">("supervised");
+  const [agentMode, setAgentMode] = useState<"supervised" | "autonomous">(() => {
+    try {
+      const saved = localStorage.getItem(`hackbot_agent_mode_${pid}`);
+      return saved === "autonomous" ? "autonomous" : "supervised";
+    } catch {
+      return "supervised";
+    }
+  });
+
+  const updateAgentMode = async (nextMode: "supervised" | "autonomous") => {
+    setAgentMode(nextMode);
+    try {
+      localStorage.setItem(`hackbot_agent_mode_${pid}`, nextMode);
+    } catch {
+      // ignore
+    }
+    if (nextMode === "autonomous") {
+      setScopeConfirmed(true);
+      setPendingApproval(null);
+    }
+    try {
+      await api.setAgentMode(pid, nextMode);
+    } catch {
+      // ignore
+    }
+  };
 
   // Multi-chat sessions & messages
   const [sessions, setSessions] = useState<any[]>([]);
@@ -165,11 +190,24 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
       }
     });
 
+    api.getAgentMode(pid)
+      .then((res) => {
+        if (active && (res.mode === "autonomous" || res.mode === "supervised")) {
+          setAgentMode(res.mode);
+          try { localStorage.setItem(`hackbot_agent_mode_${pid}`, res.mode); } catch {}
+        }
+      })
+      .catch(() => {});
+
     api.agentStatus(pid)
       .then((st) => {
         if (active && st) {
           setStatus(st.status || "idle");
-          if (st.pending_approval) setPendingApproval(st.pending_approval);
+          if (st.mode === "autonomous" || st.mode === "supervised") {
+            setAgentMode(st.mode);
+            try { localStorage.setItem(`hackbot_agent_mode_${pid}`, st.mode); } catch {}
+          }
+          if (st.pending_approval && st.mode !== "autonomous") setPendingApproval(st.pending_approval);
         }
       })
       .catch(() => {});
@@ -543,15 +581,15 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
         >
           <div className="toolbar-group">
             <span className="tac-label">Autonomous Mode</span>
-            <button type="button" className={`chip${agentMode === "supervised" ? " active" : ""}`} onClick={() => setAgentMode("supervised")}>
+            <button type="button" className={`chip${agentMode === "supervised" ? " active" : ""}`} onClick={() => updateAgentMode("supervised")}>
               Supervised
             </button>
-            <button type="button" className={`chip${agentMode === "autonomous" ? " active" : ""}`} onClick={() => setAgentMode("autonomous")}>
+            <button type="button" className={`chip${agentMode === "autonomous" ? " active" : ""}`} onClick={() => updateAgentMode("autonomous")}>
               Autonomous
             </button>
           </div>
           <div className="toolbar-group">
-            {!scopeConfirmed && (
+            {!scopeConfirmed && agentMode !== "autonomous" && (
               <button type="button" className="small emerald" onClick={handleConfirmScope} disabled={busyAction}>
                 <Check size={12} /> Confirm scope
               </button>

@@ -1106,7 +1106,9 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
             })
             try:
                 from backend.app.agent.orchestrator import orchestrator
-                v_res = await orchestrator.verify_hypothesis_with_agent(attached_hyp.id)
+                ps_mode = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+                is_auto = bool(ps_mode and ps_mode.agent_mode == "autonomous")
+                v_res = await orchestrator.verify_hypothesis_with_agent(attached_hyp.id, auto_confirm=is_auto)
                 tool_notes.append(f"Verification result: {json.dumps(v_res)}")
                 yield _sse("tool_result", {
                     "id": f"tc-{attached_hyp.id}",
@@ -1228,3 +1230,39 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
 def get_session_direct():
     from backend.app.db.session import get_db_session
     return get_db_session()
+
+
+# ---------- 13. Persisted Agent Mode (supervised | autonomous) ----------
+class AgentModeIn(BaseModel):
+    mode: str
+
+
+@router.get("/projects/{pid}/settings/agent-mode")
+def get_agent_mode(pid: int, s: Session = Depends(get_session)):
+    _require_project(s, pid)
+    ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    mode = ps.agent_mode if ps and ps.agent_mode in ("supervised", "autonomous") else "supervised"
+    return {"project_id": pid, "mode": mode}
+
+
+@router.put("/projects/{pid}/settings/agent-mode")
+def set_agent_mode(pid: int, body: AgentModeIn, s: Session = Depends(get_session)):
+    p = _require_project(s, pid)
+    mode = (body.mode or "").strip().lower()
+    if mode not in ("supervised", "autonomous"):
+        raise HTTPException(400, "mode must be 'supervised' or 'autonomous'")
+    ps = s.exec(select(ProjectSettings).where(ProjectSettings.project_id == pid)).first()
+    if not ps:
+        ps = ProjectSettings(project_id=pid, agent_mode=mode)
+        s.add(ps)
+    else:
+        ps.agent_mode = mode
+        ps.updated_at = datetime.now(timezone.utc)
+        s.add(ps)
+    # Autonomous mode requires zero human confirmation/interference
+    if mode == "autonomous" and not p.scope_confirmed:
+        p.scope_confirmed = True
+        s.add(p)
+    audit_log(s, project_id=pid, actor="operator", action="agent_mode.update", target=mode, result="allowed")
+    s.commit()
+    return {"project_id": pid, "mode": mode}

@@ -182,6 +182,7 @@ class ProjectSettings(SQLModel, table=True):
     llm_model: str = ""
     disabled_recon_tools_json: str = "[]"
     noise_profile: str = "balanced"  # off | quiet | balanced | aggressive
+    agent_mode: str = "supervised"  # supervised | autonomous
     updated_at: datetime = Field(default_factory=_now)
 
 

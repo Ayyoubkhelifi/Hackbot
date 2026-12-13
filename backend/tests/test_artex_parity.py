@@ -447,3 +447,29 @@ def test_interactive_chat_stream_and_clear(client: TestClient):
     clr = client.delete(f"/projects/{pid}/chat", params={"session_id": s1["id"]})
     assert clr.status_code == 200
     assert client.get(f"/projects/{pid}/chat", params={"session_id": s1["id"]}).json() == []
+
+
+def test_agent_mode_persistence_and_autonomous_zero_interference(client: TestClient):
+    # Create via setup (scope_confirmed=False by default)
+    setup = client.post(
+        "/projects/setup",
+        json={"name": "auto-proj", "target_url": "https://example.com"},
+    ).json()
+    pid = setup.get("project_id") or setup.get("project", {}).get("id") or setup["id"]
+
+    m0 = client.get(f"/projects/{pid}/settings/agent-mode").json()
+    assert m0["mode"] == "supervised"
+
+    # Switch to autonomous -> persisted + auto-confirms scope for 0-interference runs
+    m1 = client.put(f"/projects/{pid}/settings/agent-mode", json={"mode": "autonomous"}).json()
+    assert m1["mode"] == "autonomous"
+
+    st = client.get(f"/projects/{pid}/agent/status").json()
+    assert st["mode"] == "autonomous"
+
+    # Launch in autonomous mode should succeed without manual scope confirmation
+    with patch("backend.app.agent.orchestrator.orchestrator.launch", new_callable=AsyncMock) as mock_launch:
+        mock_launch.return_value = {"status": "starting", "mode": "autonomous"}
+        lres = client.post(f"/projects/{pid}/agent/launch", json={"mode": "autonomous"})
+        assert lres.status_code == 200
+        assert lres.json()["mode"] == "autonomous"

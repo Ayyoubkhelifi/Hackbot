@@ -259,5 +259,12 @@ export const api = {
   clearChat: (pid: number, sessionId = 0) =>
     req<any>(`/projects/${pid}/chat?session_id=${sessionId}`, { method: "DELETE" }),
   chatStreamUrl: (pid: number) => `${API}/projects/${pid}/chat/stream`,
+
+  getAgentMode: (pid: number) => req<{ project_id: number; mode: "supervised" | "autonomous" }>(`/projects/${pid}/settings/agent-mode`),
+  setAgentMode: (pid: number, mode: "supervised" | "autonomous") =>
+    req<{ project_id: number; mode: "supervised" | "autonomous" }>(`/projects/${pid}/settings/agent-mode`, {
+      method: "PUT",
+      body: JSON.stringify({ mode }),
+    }),
 };
 
