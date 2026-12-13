@@ -11,7 +11,6 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { ExplorationGraph } from "../components/ExplorationGraph";
-import { PageHeader } from "../components/PageHeader";
 import { ReconSurface } from "../components/ReconSurface";
 
 type Section = "findings" | "import" | "traffic" | "coverage" | "exploration" | "tools";
@@ -167,62 +166,69 @@ export function SurfaceAndTools({
   };
 
   return (
-    <div className="page">
-      <PageHeader
-        eyebrow="Attack surface"
-        title="Surface"
-        subtitle="A navigable recon map: target → subdomains → URLs, endpoints, files and parameters. Import traffic or replay requests without leaving the surface."
-      />
-
-      {error && <div className="alert err">{error}</div>}
-
-      <div className="page-tabs">
-        <button
-          type="button"
-          className={`page-tab${section === "findings" ? " active" : ""}`}
-          onClick={() => setSection("findings")}
-        >
-          <Network size={13} /> Recon map
-        </button>
-        <button
-          type="button"
-          className={`page-tab${section === "import" ? " active" : ""}`}
-          onClick={() => setSection("import")}
-        >
-          <Upload size={13} /> Import traffic
-        </button>
-        <button
-          type="button"
-          className={`page-tab${section === "traffic" ? " active" : ""}`}
-          onClick={() => { setSection("traffic"); loadTraffic(); }}
-        >
-          <Activity size={13} /> Traffic store
-        </button>
-        <button
-          type="button"
-          className={`page-tab${section === "coverage" ? " active" : ""}`}
-          onClick={() => { setSection("coverage"); loadCoverage(); }}
-        >
-          <ShieldCheck size={13} /> Coverage ledger
-        </button>
-        <button
-          type="button"
-          className={`page-tab${section === "exploration" ? " active" : ""}`}
-          onClick={async () => {
-            setSection("exploration");
-            try { setExplorationData(await api.getExplorationGraph(pid)); } catch {}
-          }}
-        >
-          <Network size={13} /> Exploration graph
-        </button>
-        <button
-          type="button"
-          className={`page-tab${section === "tools" ? " active" : ""}`}
-          onClick={() => setSection("tools")}
-        >
-          <Repeat size={13} /> Request tools
-        </button>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, overflow: "hidden" }}>
+      <div
+        className="toolbar"
+        style={{
+          borderRadius: 0,
+          borderTop: "none",
+          borderLeft: "none",
+          borderRight: "none",
+          padding: "8px 16px",
+          flexShrink: 0,
+        }}
+      >
+        <div className="toolbar-group">
+          <button
+            type="button"
+            className={`page-tab${section === "findings" ? " active" : ""}`}
+            onClick={() => setSection("findings")}
+          >
+            <Network size={13} /> Surface Map
+          </button>
+          <button
+            type="button"
+            className={`page-tab${section === "traffic" ? " active" : ""}`}
+            onClick={() => { setSection("traffic"); loadTraffic(); }}
+          >
+            <Activity size={13} /> Traffic
+          </button>
+          <button
+            type="button"
+            className={`page-tab${section === "coverage" ? " active" : ""}`}
+            onClick={() => { setSection("coverage"); loadCoverage(); }}
+          >
+            <ShieldCheck size={13} /> Coverage
+          </button>
+          <button
+            type="button"
+            className={`page-tab${section === "exploration" ? " active" : ""}`}
+            onClick={async () => {
+              setSection("exploration");
+              try { setExplorationData(await api.getExplorationGraph(pid)); } catch {}
+            }}
+          >
+            <Network size={13} /> Graph
+          </button>
+          <button
+            type="button"
+            className={`page-tab${section === "import" ? " active" : ""}`}
+            onClick={() => setSection("import")}
+          >
+            <Upload size={13} /> Import
+          </button>
+          <button
+            type="button"
+            className={`page-tab${section === "tools" ? " active" : ""}`}
+            onClick={() => setSection("tools")}
+          >
+            <Repeat size={13} /> Tools
+          </button>
+        </div>
+        {error && <span className="mono xs" style={{ color: "var(--crimson)" }}>{error}</span>}
       </div>
+
+      <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: section === "findings" ? "12px 16px" : "18px 24px" }}>
 
       {section === "findings" && (
         <ReconSurface pid={pid} initialRunId={initialRunId} onNavigateToOps={onNavigateToOps} />
@@ -604,6 +610,7 @@ export function SurfaceAndTools({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

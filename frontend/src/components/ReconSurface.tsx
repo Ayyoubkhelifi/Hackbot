@@ -13,7 +13,10 @@ import {
   Layers,
   Link2,
   ListTree,
+  Maximize2,
+  Minimize2,
   Network,
+  PanelLeft,
   Play,
   RefreshCw,
   Search,
@@ -22,7 +25,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
-import { Metric, PageHeader } from "../components/PageHeader";
+import { PageHeader } from "../components/PageHeader";
 
 type Tab = "map" | "subdomains" | "urls" | "endpoints" | "files" | "params" | "other";
 
@@ -122,13 +125,18 @@ function SurfaceMap({
   selectedHost,
   onSelectHost,
   onSelectEndpoint,
+  isFullscreen,
+  onToggleFullscreen,
 }: {
   surface: AnyRec;
   selectedHost: string | null;
   onSelectHost: (host: string | null) => void;
   onSelectEndpoint: (endpoint: AnyRec) => void;
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const [mapW, setMapW] = useState(620);
   useEffect(() => {
     const el = scrollRef.current;
@@ -267,7 +275,29 @@ function SurfaceMap({
   }
 
   return (
-    <div className="recon-map">
+    <div
+      ref={wrapRef}
+      className={`recon-map${isFullscreen ? " recon-map-fullscreen" : ""}`}
+      style={
+        isFullscreen
+          ? {
+              position: "fixed",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              width: "100vw",
+              height: "100vh",
+              zIndex: 9999,
+              background: "var(--bg-void)",
+              padding: "16px 20px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }
+          : undefined
+      }
+    >
       <div className="recon-map-legend">
         <span><i className="dot root" /> target</span>
         <span><i className="dot host" /> subdomain</span>
@@ -278,8 +308,34 @@ function SurfaceMap({
             Back to all subdomains
           </button>
         )}
+        <button
+          type="button"
+          className={`small ${isFullscreen ? "primary" : ""}`}
+          style={{ marginLeft: "auto" }}
+          onClick={() => {
+            const next = !isFullscreen;
+            onToggleFullscreen();
+            try {
+              if (next && wrapRef.current?.requestFullscreen && !document.fullscreenElement) {
+                wrapRef.current.requestFullscreen().catch(() => {});
+              } else if (!next && document.fullscreenElement) {
+                document.exitFullscreen().catch(() => {});
+              }
+            } catch {
+              // CSS fixed 100vw x 100vh fallback handles it
+            }
+          }}
+          title="Toggle full screen (Ctrl+F)"
+        >
+          {isFullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+          {isFullscreen ? "Exit Full Screen (Esc)" : "Full Screen (Ctrl+F)"}
+        </button>
       </div>
-      <div className="recon-map-scroll" ref={scrollRef}>
+      <div
+        className="recon-map-scroll"
+        ref={scrollRef}
+        style={isFullscreen ? { flex: 1, minHeight: 0, maxHeight: "none", height: "100%" } : undefined}
+      >
         <div style={{ width: totalW, height: totalH, position: "relative" }}>
           <svg width={totalW} height={totalH} className="recon-map-lines" aria-hidden="true">
             {links.map((l) => (
@@ -365,6 +421,32 @@ export function ReconSurface({
   const [selectedHost, setSelectedHost] = useState<string | null>(null);
   const [selectedEndpoint, setSelectedEndpoint] = useState<AnyRec | null>(null);
   const [copied, setCopied] = useState("");
+  const [showRail, setShowRail] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && tab === "map") {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsFullscreen((v) => !v);
+      } else if (e.key === "Escape" && isFullscreen) {
+        setIsFullscreen(false);
+      }
+    };
+    const onFsChange = () => {
+      if (!document.fullscreenElement) {
+        // Keep in sync if user pressed browser Esc
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("fullscreenchange", onFsChange);
+    };
+  }, [tab, isFullscreen]);
 
   const load = async () => {
     try {
@@ -542,26 +624,31 @@ export function ReconSurface({
   const counts = surface.counts || {};
 
   return (
-    <div className="page">
-      <PageHeader
-        eyebrow="Attack surface"
-        title="Recon map"
-        subtitle="Follow the path from target → subdomain → endpoint → file. Every node is clickable and every list is filtered by the selected host."
-        actions={headerActions}
-      />
+    <div className="stack" style={{ gap: 10 }}>
+      <div className="toolbar" style={{ padding: "8px 12px" }}>
+        <div className="toolbar-group">
+          <button
+            type="button"
+            className={`small ${showRail ? "cyan" : "ghost"}`}
+            onClick={() => setShowRail((v) => !v)}
+            title="Toggle subdomains rail"
+          >
+            <PanelLeft size={13} /> Subdomains ({filteredHosts.length})
+          </button>
+          <span className="mono xs muted">
+            {counts.live_hosts ?? 0} live · {counts.endpoints ?? 0} endpoints · {counts.urls ?? 0} urls
+          </span>
+        </div>
+        <div className="toolbar-group">{headerActions}</div>
+      </div>
 
       {error && <div className="alert err">{error}</div>}
 
-      <div className="surface-grid recon-metrics">
-        <Metric label="Subdomains" value={counts.subdomains ?? 0} tone="cyan" />
-        <Metric label="Live hosts" value={counts.live_hosts ?? 0} tone="emerald" />
-        <Metric label="URLs" value={counts.urls ?? 0} tone="amber" />
-        <Metric label="Endpoints" value={counts.endpoints ?? 0} tone="violet" />
-        <Metric label="Files" value={counts.files ?? 0} tone="amber" />
-        <Metric label="Findings" value={(counts.ffuf_hits ?? 0) + (counts.nuclei_findings ?? 0)} tone="cyan" />
-      </div>
-
-      <div className="recon-explorer">
+      <div
+        className="recon-explorer"
+        style={{ gridTemplateColumns: showRail ? "280px minmax(0, 1fr)" : "minmax(0, 1fr)" }}
+      >
+        {showRail && (
         <aside className="recon-rail">
           <div className="recon-rail-head">
             <span className="tac-label">Subdomains ({filteredHosts.length})</span>
@@ -619,6 +706,7 @@ export function ReconSurface({
             )}
           </div>
         </aside>
+        )}
 
         <section className="recon-detail">
           <div className="recon-detail-head">
@@ -706,6 +794,8 @@ export function ReconSurface({
                 setSelectedEndpoint(null);
               }}
               onSelectEndpoint={setSelectedEndpoint}
+              isFullscreen={isFullscreen}
+              onToggleFullscreen={() => setIsFullscreen((v) => !v)}
             />
           )}
 
