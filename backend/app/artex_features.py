@@ -885,9 +885,14 @@ def restore_archive_endpoint(body: ArchiveRestoreIn, s: Session = Depends(get_se
         raise HTTPException(400, str(ex))
 
 
-# ---------- 12. Interactive Streaming Agent Chat ----------
+# ---------- 12. Interactive Streaming Agent Chat & Multi-Chat Sessions ----------
+class ChatSessionIn(BaseModel):
+    title: str = "New chat"
+
+
 class ChatStreamIn(BaseModel):
     message: str
+    session_id: Optional[int] = None
     hypothesis_id: Optional[int] = None
     endpoint_id: Optional[int] = None
     recon_note: str = ""
@@ -895,12 +900,96 @@ class ChatStreamIn(BaseModel):
     retry: bool = False
 
 
+@router.get("/projects/{pid}/chats")
+def list_chat_sessions(pid: int, s: Session = Depends(get_session)):
+    from backend.app.db.models import ChatMessage, ChatSession
+
+    _require_project(s, pid)
+    # Migrate any legacy un-sessioned messages into a default session
+    orphans = s.exec(
+        select(ChatMessage).where(ChatMessage.project_id == pid, ChatMessage.session_id == None)  # noqa: E711
+    ).all()
+    if orphans:
+        first_user = next((m.content for m in orphans if m.role == "user" and m.content.strip()), "Previous chat")
+        migrated = ChatSession(project_id=pid, title=first_user.splitlines()[0][:48])
+        s.add(migrated)
+        s.commit()
+        s.refresh(migrated)
+        for m in orphans:
+            m.session_id = migrated.id
+            s.add(m)
+        s.commit()
+
+    sessions = s.exec(
+        select(ChatSession).where(ChatSession.project_id == pid).order_by(ChatSession.updated_at.desc(), ChatSession.id.desc())
+    ).all()
+    items = []
+    for cs in sessions:
+        msgs = s.exec(
+            select(ChatMessage).where(ChatMessage.session_id == cs.id).order_by(ChatMessage.id.asc())
+        ).all()
+        last_msg = msgs[-1].content if msgs else ""
+        items.append({
+            **cs.model_dump(mode="json"),
+            "message_count": len(msgs),
+            "preview": last_msg.replace("<!--THINKING-->", "").splitlines()[0][:80] if last_msg else "",
+        })
+    return {"items": items}
+
+
+@router.post("/projects/{pid}/chats")
+def create_chat_session(pid: int, body: ChatSessionIn, s: Session = Depends(get_session)):
+    from backend.app.db.models import ChatSession
+
+    _require_project(s, pid)
+    cs = ChatSession(project_id=pid, title=(body.title or "New chat").strip()[:80] or "New chat")
+    s.add(cs)
+    s.commit()
+    s.refresh(cs)
+    return {**cs.model_dump(mode="json"), "message_count": 0, "preview": ""}
+
+
+@router.patch("/projects/{pid}/chats/{sid}")
+def rename_chat_session(pid: int, sid: int, body: ChatSessionIn, s: Session = Depends(get_session)):
+    from backend.app.db.models import ChatSession
+
+    _require_project(s, pid)
+    cs = s.get(ChatSession, sid)
+    if not cs or cs.project_id != pid:
+        raise HTTPException(404, "chat session not found")
+    cs.title = (body.title or cs.title).strip()[:80] or cs.title
+    cs.updated_at = datetime.now(timezone.utc)
+    s.add(cs)
+    s.commit()
+    s.refresh(cs)
+    return cs.model_dump(mode="json")
+
+
+@router.delete("/projects/{pid}/chats/{sid}")
+def delete_chat_session(pid: int, sid: int, s: Session = Depends(get_session)):
+    from backend.app.db.models import ChatMessage, ChatSession
+
+    _require_project(s, pid)
+    cs = s.get(ChatSession, sid)
+    if not cs or cs.project_id != pid:
+        raise HTTPException(404, "chat session not found")
+    msgs = s.exec(select(ChatMessage).where(ChatMessage.session_id == sid)).all()
+    for m in msgs:
+        s.delete(m)
+    s.delete(cs)
+    s.commit()
+    return {"deleted": sid}
+
+
 @router.delete("/projects/{pid}/chat")
-def clear_project_chat(pid: int, s: Session = Depends(get_session)):
+def clear_project_chat(pid: int, session_id: int = 0, s: Session = Depends(get_session)):
     from backend.app.db.models import ChatMessage
 
     _require_project(s, pid)
-    rows = s.exec(select(ChatMessage).where(ChatMessage.project_id == pid)).all()
+    stmt = select(ChatMessage).where(ChatMessage.project_id == pid)
+    if session_id > 0:
+        stmt = stmt.where(ChatMessage.session_id == session_id)
+    rows = s.exec(stmt).all()
     for r in rows:
         s.delete(r)
     s.commit()
@@ -912,12 +1001,26 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
     import asyncio
     from fastapi.responses import StreamingResponse
     from backend.app.agent.llm import get_configured_provider, stream_llm_chat
-    from backend.app.db.models import ChatMessage, ScopeRule
+    from backend.app.db.models import ChatMessage, ChatSession, ScopeRule
 
     proj = _require_project(s, pid)
     user_text = (body.message or "").strip()
     if not user_text:
         raise HTTPException(400, "message is required")
+
+    # Resolve or auto-create ChatSession
+    chat_sess = s.get(ChatSession, body.session_id) if body.session_id else None
+    if not chat_sess or chat_sess.project_id != pid:
+        chat_sess = ChatSession(project_id=pid, title=user_text.splitlines()[0][:48])
+        s.add(chat_sess)
+        s.commit()
+        s.refresh(chat_sess)
+    elif chat_sess.title in ("New chat", "Previous chat", ""):
+        chat_sess.title = user_text.splitlines()[0][:48]
+    chat_sess.updated_at = datetime.now(timezone.utc)
+    s.add(chat_sess)
+    s.commit()
+    active_session_id = chat_sess.id
 
     # Build attached context summary
     ctx_parts: list[str] = []
@@ -944,12 +1047,15 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
         display_user = f"{user_text}\n\n" + "\n".join(ctx_parts)
 
     if not body.retry:
-        s.add(ChatMessage(project_id=pid, role="user", content=display_user[:4000]))
+        s.add(ChatMessage(project_id=pid, session_id=active_session_id, role="user", content=display_user[:4000]))
         s.commit()
 
-    # Load recent chat history + project snapshot
+    # Load recent chat history for THIS session
     history_rows = s.exec(
-        select(ChatMessage).where(ChatMessage.project_id == pid).order_by(ChatMessage.id.desc()).limit(12)
+        select(ChatMessage)
+        .where(ChatMessage.project_id == pid, ChatMessage.session_id == active_session_id)
+        .order_by(ChatMessage.id.desc())
+        .limit(12)
     ).all()
     llm_messages = [
         {"role": "assistant" if r.role == "agent" else r.role, "content": r.content}
@@ -1096,12 +1202,13 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
         )
         if final_text:
             with get_session_direct() as db_s:
-                msg = ChatMessage(project_id=pid, role="agent", content=persisted_body[:8000])
+                msg = ChatMessage(project_id=pid, session_id=active_session_id, role="agent", content=persisted_body[:8000])
                 db_s.add(msg)
                 db_s.commit()
                 db_s.refresh(msg)
                 yield _sse("done", {
                     "message_id": msg.id,
+                    "session_id": active_session_id,
                     "provider": prov,
                     "model": model or "heuristic",
                     "latency_ms": latency_ms,
@@ -1109,6 +1216,7 @@ async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends
         else:
             yield _sse("done", {
                 "message_id": None,
+                "session_id": active_session_id,
                 "provider": prov,
                 "model": model or "heuristic",
                 "latency_ms": latency_ms,

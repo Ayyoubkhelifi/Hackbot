@@ -2159,12 +2159,14 @@ class ChatIn(BaseModel):
 
 
 @app.get("/projects/{pid}/chat")
-def list_chat(pid: int, limit: int = 50, s: Session = Depends(get_session)):
+def list_chat(pid: int, session_id: int = 0, limit: int = 100, s: Session = Depends(get_session)):
     from backend.app.db.models import ChatMessage
     if not s.get(Project, pid):
         raise HTTPException(404, "Project not found")
-    rows = s.exec(select(ChatMessage).where(ChatMessage.project_id == pid)
-                  .order_by(ChatMessage.id.desc()).limit(max(1, min(limit, 200)))).all()  # type: ignore[attr-defined]
+    stmt = select(ChatMessage).where(ChatMessage.project_id == pid)
+    if session_id > 0:
+        stmt = stmt.where(ChatMessage.session_id == session_id)
+    rows = s.exec(stmt.order_by(ChatMessage.id.desc()).limit(max(1, min(limit, 200)))).all()  # type: ignore[attr-defined]
     return [J(r) for r in reversed(rows)]
 
 

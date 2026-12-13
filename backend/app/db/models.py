@@ -270,11 +270,22 @@ class JobEvent(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_now)
 
 
+class ChatSession(SQLModel, table=True):
+    """Named chat conversation within a project."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id")
+    title: str = "New chat"
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
 class ChatMessage(SQLModel, table=True):
     """Per-project persistent chat (dashboard pane or MCP-driven)."""
 
     id: Optional[int] = Field(default=None, primary_key=True)
     project_id: int = Field(foreign_key="project.id")
+    session_id: Optional[int] = Field(default=None, foreign_key="chatsession.id")
     role: str = "user"  # user | agent | system
     content: str = ""
     linked_job_id: Optional[int] = Field(default=None, foreign_key="job.id")

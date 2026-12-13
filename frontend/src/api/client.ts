@@ -246,9 +246,18 @@ export const api = {
 
   exportArchive: (pid: number) => req<any>(`/projects/${pid}/archive`),
 
-  // Interactive Streaming Chat
-  getChat: (pid: number, limit = 50) => req<any[]>(`/projects/${pid}/chat?limit=${limit}`),
-  clearChat: (pid: number) => req<any>(`/projects/${pid}/chat`, { method: "DELETE" }),
+  // Interactive Streaming Chat & Multi-Chat Sessions
+  listChatSessions: (pid: number) => req<{ items: any[] }>(`/projects/${pid}/chats`),
+  createChatSession: (pid: number, title = "New chat") =>
+    req<any>(`/projects/${pid}/chats`, { method: "POST", body: JSON.stringify({ title }) }),
+  renameChatSession: (pid: number, sid: number, title: string) =>
+    req<any>(`/projects/${pid}/chats/${sid}`, { method: "PATCH", body: JSON.stringify({ title }) }),
+  deleteChatSession: (pid: number, sid: number) =>
+    req<any>(`/projects/${pid}/chats/${sid}`, { method: "DELETE" }),
+  getChat: (pid: number, sessionId = 0, limit = 100) =>
+    req<any[]>(`/projects/${pid}/chat?session_id=${sessionId}&limit=${limit}`),
+  clearChat: (pid: number, sessionId = 0) =>
+    req<any>(`/projects/${pid}/chat?session_id=${sessionId}`, { method: "DELETE" }),
   chatStreamUrl: (pid: number) => `${API}/projects/${pid}/chat/stream`,
 };
 

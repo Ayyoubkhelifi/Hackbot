@@ -415,19 +415,35 @@ def test_interactive_chat_stream_and_clear(client: TestClient):
         json={"title": "Test SQLi on /search", "category": "SQLi"},
     ).json()
 
+    # Create two separate chat sessions
+    s1 = client.post(f"/projects/{pid}/chats", json={"title": "SQLi Hunt"}).json()
+    s2 = client.post(f"/projects/{pid}/chats", json={"title": "IDOR Check"}).json()
+    assert s1["id"] != s2["id"]
+
     r = client.post(
         f"/projects/{pid}/chat/stream",
-        json={"message": "Verify this hypothesis", "hypothesis_id": h["id"], "action": "verify"},
+        json={"message": "Verify this hypothesis", "session_id": s1["id"], "hypothesis_id": h["id"], "action": "verify"},
     )
     assert r.status_code == 200
     body = r.text
+    assert "event: thinking" in body
     assert "event: tool_call" in body
     assert "event: delta" in body
     assert "event: done" in body
 
-    hist = client.get(f"/projects/{pid}/chat").json()
-    assert len(hist) >= 2
+    # Session 1 has messages; Session 2 is empty
+    hist1 = client.get(f"/projects/{pid}/chat", params={"session_id": s1["id"]}).json()
+    hist2 = client.get(f"/projects/{pid}/chat", params={"session_id": s2["id"]}).json()
+    assert len(hist1) >= 2
+    assert len(hist2) == 0
 
-    clr = client.delete(f"/projects/{pid}/chat")
+    # Rename and delete session 2
+    ren = client.patch(f"/projects/{pid}/chats/{s2['id']}", json={"title": "IDOR Renamed"}).json()
+    assert ren["title"] == "IDOR Renamed"
+    client.delete(f"/projects/{pid}/chats/{s2['id']}")
+    listed = client.get(f"/projects/{pid}/chats").json()["items"]
+    assert all(x["id"] != s2["id"] for x in listed)
+
+    clr = client.delete(f"/projects/{pid}/chat", params={"session_id": s1["id"]})
     assert clr.status_code == 200
-    assert client.get(f"/projects/{pid}/chat").json() == []
+    assert client.get(f"/projects/{pid}/chat", params={"session_id": s1["id"]}).json() == []

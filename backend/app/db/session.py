@@ -57,6 +57,7 @@ def _migrate_playbook_columns() -> None:
         "poe_level": "VARCHAR DEFAULT 'none'",
         "retest_status": "VARCHAR DEFAULT ''",
     })
+    _add_columns("chatmessage", {"session_id": "INTEGER"})
 
 
 def _add_columns(table: str, columns: dict[str, str]) -> None:

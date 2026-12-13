@@ -17,10 +17,13 @@ import {
   CheckCircle2,
   AlertTriangle,
   Bot,
+  Plus,
+  PanelLeft,
+  PanelRight,
+  MessageSquare,
 } from "lucide-react";
 import { api } from "../api/client";
 import { ChatMessageBody } from "../components/ChatMessageBody";
-import { PageHeader } from "../components/PageHeader";
 
 interface LogEvent {
   id: string;
@@ -60,7 +63,13 @@ function splitPersistedThinking(raw: string): { thinking: string; content: strin
 }
 
 export function LiveAgentRoom({ pid }: { pid: number }) {
+  // Toggleable side drawers — closed by default so Chat is 100% main component
+  const [showHistory, setShowHistory] = useState<boolean>(false);
+  const [showInspector, setShowInspector] = useState<boolean>(false);
+  const [showAgentControls, setShowAgentControls] = useState<boolean>(false);
   const [rightTab, setRightTab] = useState<"activity" | "network" | "reasoning">("activity");
+
+  // Autonomous agent state
   const [events, setEvents] = useState<LogEvent[]>([]);
   const [status, setStatus] = useState<string>("idle");
   const [pendingApproval, setPendingApproval] = useState<any>(null);
@@ -70,10 +79,14 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
   const [scopeConfirmed, setScopeConfirmed] = useState<boolean>(true);
   const [agentMode, setAgentMode] = useState<"supervised" | "autonomous">("supervised");
 
-  // Interactive Chat State
+  // Multi-chat sessions & messages
+  const [sessions, setSessions] = useState<any[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatItem[]>([]);
   const [input, setInput] = useState<string>("");
   const [streaming, setStreaming] = useState<boolean>(false);
+
+  // Context attachments
   const [hypotheses, setHypotheses] = useState<any[]>([]);
   const [endpoints, setEndpoints] = useState<any[]>([]);
   const [attachOpen, setAttachOpen] = useState<boolean>(false);
@@ -83,28 +96,54 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Load chat history, hypotheses, endpoints, and URL attachment params
+  const loadSessionMessages = async (sessionId: number) => {
+    try {
+      const rows = await api.getChat(pid, sessionId, 150);
+      setMessages(
+        (rows || []).map((r: any) => {
+          const parsed = splitPersistedThinking(r.content || "");
+          return {
+            id: `db-${r.id}`,
+            role: r.role === "user" ? "user" : "assistant",
+            content: parsed.content,
+            thinking: parsed.thinking,
+          };
+        })
+      );
+    } catch {
+      setMessages([]);
+    }
+  };
+
+  const refreshSessions = async (selectId?: number) => {
+    try {
+      const res = await api.listChatSessions(pid);
+      const list = res.items || [];
+      setSessions(list);
+      const targetId = selectId ?? activeSessionId;
+      if (targetId && list.some((s: any) => s.id === targetId)) {
+        setActiveSessionId(targetId);
+        await loadSessionMessages(targetId);
+      } else if (list.length > 0) {
+        setActiveSessionId(list[0].id);
+        await loadSessionMessages(list[0].id);
+      } else {
+        setActiveSessionId(null);
+        setMessages([]);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     let active = true;
     setEvents([]);
     setSelectedExchange(null);
+    setActiveSessionId(null);
+    setMessages([]);
 
-    api.getChat(pid, 60)
-      .then((rows) => {
-        if (!active || !Array.isArray(rows)) return;
-        setMessages(
-          rows.map((r: any) => {
-            const parsed = splitPersistedThinking(r.content || "");
-            return {
-              id: `db-${r.id}`,
-              role: r.role === "user" ? "user" : "assistant",
-              content: parsed.content,
-              thinking: parsed.thinking,
-            };
-          })
-        );
-      })
-      .catch(() => {});
+    refreshSessions();
 
     Promise.all([
       api.hypotheses(pid).catch(() => []),
@@ -177,12 +216,53 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
     }
   }, [messages, streaming]);
 
+  const handleNewChat = async () => {
+    if (streaming) return;
+    try {
+      const created = await api.createChatSession(pid, "New chat");
+      setSessions((prev) => [created, ...prev]);
+      setActiveSessionId(created.id);
+      setMessages([]);
+      setInput("");
+    } catch {
+      setActiveSessionId(null);
+      setMessages([]);
+    }
+  };
+
+  const handleSelectSession = async (sid: number) => {
+    if (streaming || sid === activeSessionId) return;
+    setActiveSessionId(sid);
+    await loadSessionMessages(sid);
+  };
+
+  const handleDeleteSession = async (e: any, sid: number) => {
+    e.stopPropagation();
+    try {
+      await api.deleteChatSession(pid, sid);
+      const remaining = sessions.filter((s) => s.id !== sid);
+      setSessions(remaining);
+      if (activeSessionId === sid) {
+        if (remaining.length > 0) {
+          setActiveSessionId(remaining[0].id);
+          await loadSessionMessages(remaining[0].id);
+        } else {
+          setActiveSessionId(null);
+          setMessages([]);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const sendChatMessage = async (overrideText?: string, isRetryPayload?: any) => {
     const text = (isRetryPayload?.message ?? overrideText ?? input).trim();
     if (!text || streaming) return;
 
     const payload = isRetryPayload || {
       message: text,
+      session_id: activeSessionId,
       hypothesis_id: attachedHyp?.id ?? null,
       endpoint_id: attachedEp?.id ?? null,
       action: attachedHyp && /verify|retest|prove/i.test(text) ? "verify" : "chat",
@@ -229,6 +309,7 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
+      let resolvedSessionId = activeSessionId;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -296,10 +377,11 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
           } else if (evName === "error") {
             setMessages((prev) =>
               prev.map((m) =>
-                m.id === assistantId ? { ...m, streaming: false, error: obj.error || "Stream failed" } : m
+                m.id === assistantId ? { ...m, streaming: false, isThinking: false, error: obj.error || "Stream failed" } : m
               )
             );
           } else if (evName === "done") {
+            if (obj.session_id) resolvedSessionId = obj.session_id;
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
@@ -315,16 +397,21 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
           }
         }
       }
-      setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false } : m)));
+      setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, isThinking: false } : m)));
+      // Refresh session list so title & message count stay synced
+      api.listChatSessions(pid).then((r) => {
+        setSessions(r.items || []);
+        if (resolvedSessionId) setActiveSessionId(resolvedSessionId);
+      }).catch(() => {});
     } catch (ex: any) {
       if (ex?.name === "AbortError") {
         setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, content: m.content + "\n\n*[Stopped by operator]*" } : m))
+          prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, isThinking: false, content: m.content + "\n\n*[Stopped by operator]*" } : m))
         );
       } else {
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === assistantId ? { ...m, streaming: false, error: ex?.message || String(ex) } : m
+            m.id === assistantId ? { ...m, streaming: false, isThinking: false, error: ex?.message || String(ex) } : m
           )
         );
       }
@@ -349,6 +436,7 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
       setBusyAction(true);
       const res = await api.launchAgent(pid, { max_steps: 20, mode: agentMode });
       setStatus(res.status || "starting");
+      setShowInspector(true);
     } catch (e: any) {
       alert(`Failed to launch agent: ${e?.message || e}`);
     } finally {
@@ -381,27 +469,93 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
   const isRunning = ["starting", "recon", "analyzing", "testing", "running", "waiting_approval"].includes(status);
   const httpExchanges = events.filter((e) => e.type === "http_exchange").slice(-40).reverse();
   const thoughts = events.filter((e) => e.type === "thought").slice(-30).reverse();
+  const activeSessionObj = sessions.find((s) => s.id === activeSessionId);
 
   return (
-    <div className="page" style={{ height: "100%", paddingBottom: 16 }}>
-      <PageHeader
-        eyebrow="Operations"
-        title="Agent Chat & Mission Control"
-        subtitle="Interactive security assistant with live streaming, finding/endpoint context attachment, and autonomous run controls."
-        actions={
-          <>
-            <span className={`badge st-${status}`}>
-              {isRunning && <span className="pulse-dot" style={{ background: "currentColor" }} />}
-              {status.toUpperCase()}
-            </span>
-            <div className="row" style={{ gap: 2, padding: 2, background: "var(--bg-base)", border: "1px solid var(--border)", borderRadius: "var(--radius-md)" }}>
-              <button type="button" className={`chip${agentMode === "supervised" ? " active" : ""}`} style={{ border: "none" }} onClick={() => setAgentMode("supervised")}>
-                Supervised
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, overflow: "hidden" }}>
+      {/* Compact Antigravity-style Top Bar */}
+      <div
+        className="toolbar"
+        style={{
+          borderRadius: 0,
+          borderTop: "none",
+          borderLeft: "none",
+          borderRight: "none",
+          padding: "8px 16px",
+          flexShrink: 0,
+        }}
+      >
+        <div className="toolbar-group">
+          <button
+            type="button"
+            className={`small ${showHistory ? "cyan" : "ghost"}`}
+            onClick={() => setShowHistory((v) => !v)}
+            title="Toggle chat history"
+          >
+            <PanelLeft size={14} /> Chats ({sessions.length})
+          </button>
+          <button type="button" className="small" onClick={handleNewChat} disabled={streaming}>
+            <Plus size={13} /> New chat
+          </button>
+          <div style={{ width: 1, height: 18, background: "var(--border)" }} />
+          <span className="mono small" style={{ fontWeight: 600, color: "var(--text)" }}>
+            {activeSessionObj?.title || "New chat"}
+          </span>
+        </div>
+
+        <div className="toolbar-group">
+          <span className={`badge st-${status}`}>
+            {isRunning && <span className="pulse-dot" style={{ background: "currentColor" }} />}
+            {status.toUpperCase()}
+          </span>
+          <button
+            type="button"
+            className={`small ${showAgentControls ? "cyan" : "ghost"}`}
+            onClick={() => setShowAgentControls((v) => !v)}
+            title="Toggle autonomous agent controls"
+          >
+            <Zap size={13} /> Agent Run
+          </button>
+          <button
+            type="button"
+            className={`small ${showInspector ? "cyan" : "ghost"}`}
+            onClick={() => setShowInspector((v) => !v)}
+            title="Toggle live activity & HTTP inspector"
+          >
+            <PanelRight size={14} /> Inspector {events.length > 0 ? `(${events.length})` : ""}
+          </button>
+        </div>
+      </div>
+
+      {/* Collapsible Autonomous Agent Controls Bar */}
+      {showAgentControls && (
+        <div
+          className="toolbar"
+          style={{
+            borderRadius: 0,
+            borderTop: "none",
+            borderLeft: "none",
+            borderRight: "none",
+            padding: "8px 16px",
+            background: "var(--bg-panel)",
+            flexShrink: 0,
+          }}
+        >
+          <div className="toolbar-group">
+            <span className="tac-label">Autonomous Mode</span>
+            <button type="button" className={`chip${agentMode === "supervised" ? " active" : ""}`} onClick={() => setAgentMode("supervised")}>
+              Supervised
+            </button>
+            <button type="button" className={`chip${agentMode === "autonomous" ? " active" : ""}`} onClick={() => setAgentMode("autonomous")}>
+              Autonomous
+            </button>
+          </div>
+          <div className="toolbar-group">
+            {!scopeConfirmed && (
+              <button type="button" className="small emerald" onClick={handleConfirmScope} disabled={busyAction}>
+                <Check size={12} /> Confirm scope
               </button>
-              <button type="button" className={`chip${agentMode === "autonomous" ? " active" : ""}`} style={{ border: "none" }} onClick={() => setAgentMode("autonomous")}>
-                Autonomous
-              </button>
-            </div>
+            )}
             {status === "paused" ? (
               <button type="button" className="small emerald" onClick={() => handleControl("resume")} disabled={busyAction}>
                 <Play size={12} /> Resume
@@ -417,26 +571,12 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
             <button type="button" className="small primary" onClick={handleLaunch} disabled={busyAction}>
               <Zap size={12} /> {isRunning ? "Re-launch" : "Launch agent"}
             </button>
-          </>
-        }
-      />
-
-      {!scopeConfirmed && (
-        <div className="approval-banner" role="alert">
-          <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <div>
-              <div className="approval-title"><ShieldAlert size={14} /> Scope not confirmed</div>
-              <div className="xs dim">Review the scope rules, then confirm before launching autonomous scans.</div>
-            </div>
-            <button type="button" className="small emerald" onClick={handleConfirmScope} disabled={busyAction}>
-              <Check size={12} /> Confirm scope
-            </button>
           </div>
         </div>
       )}
 
       {pendingApproval && (
-        <div className="approval-banner" role="alert">
+        <div className="approval-banner" role="alert" style={{ margin: "10px 16px 0", flexShrink: 0 }}>
           <div className="row" style={{ justifyContent: "space-between" }}>
             <div className="approval-title"><ShieldAlert size={14} /> Authorization required — {pendingApproval.tier}</div>
             <span className="mono xs muted">{pendingApproval.target_url}</span>
@@ -450,285 +590,364 @@ export function LiveAgentRoom({ pid }: { pid: number }) {
         </div>
       )}
 
-      <div style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "minmax(0, 1.55fr) minmax(300px, 0.95fr)", gap: 12 }}>
-        {/* Left: Cursor / Claude Code Style Chat */}
-        <div className="chat-shell">
-          <div className="toolbar" style={{ borderRadius: 0, borderLeft: "none", borderRight: "none", borderTop: "none" }}>
-            <div className="row" style={{ gap: 8 }}>
-              <Bot size={14} style={{ color: "var(--crimson)" }} />
-              <span className="section-title" style={{ fontSize: 12.5 }}>HackBot Assistant</span>
-              <span className="mono xs muted">Project #{pid}</span>
-            </div>
-            <button
-              type="button"
-              className="ghost small"
-              title="Clear chat history"
-              onClick={async () => {
-                await api.clearChat(pid);
-                setMessages([]);
-              }}
-            >
-              <Trash2 size={12} /> Clear
-            </button>
-          </div>
-
-          <div ref={chatScrollRef} className="chat-thread">
-            {messages.length === 0 ? (
-              <div style={{ margin: "auto", textAlign: "center", maxWidth: 460, display: "flex", flexDirection: "column", gap: 12, alignItems: "center" }}>
-                <Bot size={26} style={{ color: "var(--crimson)", opacity: 0.85 }} />
-                <div style={{ fontWeight: 600, fontSize: 14 }}>Ask HackBot to analyze, verify, or test</div>
-                <div className="xs muted">
-                  Attach a hypothesis or endpoint below to verify Proof-of-Exploit, inspect recon findings, or plan your next test.
-                </div>
-                <div className="row" style={{ justifyContent: "center", gap: 6, marginTop: 4 }}>
-                  {[
-                    "Summarize the attack surface & top risks",
-                    "Which endpoints are highest priority for IDOR?",
-                    "Check coverage gaps and suggest next tests",
-                  ].map((q) => (
-                    <button key={q} type="button" className="chip" onClick={() => sendChatMessage(q)}>
-                      {q}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              messages.map((m) => (
-                <div key={m.id} className={`chat-msg ${m.role}`}>
-                  {m.role === "user" ? (
-                    <>
-                      {m.attachedLabel && (
-                        <div className="attach-chip" style={{ alignSelf: "flex-start", marginBottom: 4 }}>
-                          <Paperclip size={11} /> {m.attachedLabel}
-                        </div>
-                      )}
-                      <div style={{ fontSize: 13, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{m.content}</div>
-                    </>
-                  ) : (
-                    <>
-                      {m.tools && m.tools.length > 0 && (
-                        <div className="stack" style={{ gap: 6, marginBottom: 4 }}>
-                          {m.tools.map((tc) => (
-                            <div key={tc.id} className="chat-tool-card">
-                              <div className="row" style={{ justifyContent: "space-between" }}>
-                                <span className="mono xs" style={{ fontWeight: 600 }}>
-                                  {tc.status === "ok" ? (
-                                    <CheckCircle2 size={12} style={{ color: "var(--emerald)", verticalAlign: "middle", marginRight: 5 }} />
-                                  ) : tc.status === "error" ? (
-                                    <AlertTriangle size={12} style={{ color: "var(--crimson)", verticalAlign: "middle", marginRight: 5 }} />
-                                  ) : (
-                                    <RotateCw size={12} style={{ color: "var(--cyan)", verticalAlign: "middle", marginRight: 5 }} />
-                                  )}
-                                  {tc.tool} — {tc.target}
-                                </span>
-                                <span className="badge">{tc.status}</span>
-                              </div>
-                              {tc.summary && <div className="mono xs dim" style={{ marginTop: 4 }}>{tc.summary}</div>}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {m.retryStatus && (
-                        <div className="mono xs" style={{ color: "var(--amber)" }}>
-                          <RotateCw size={11} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                          {m.retryStatus}
-                        </div>
-                      )}
-
-                      <ChatMessageBody
-                        content={m.content}
-                        thinking={m.thinking}
-                        isThinking={m.isThinking}
-                        streaming={m.streaming && !m.error}
-                        meta={m.meta}
-                      />
-
-                      {m.error && (
-                        <div className="alert err row" style={{ justifyContent: "space-between" }}>
-                          <span className="mono xs">{m.error}</span>
-                          {m.requestPayload && (
-                            <button
-                              type="button"
-                              className="small primary"
-                              onClick={() => sendChatMessage(undefined, m.requestPayload)}
-                            >
-                              <RotateCw size={11} /> Retry
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="chat-composer">
-            {(attachedHyp || attachedEp) && (
-              <div className="row" style={{ gap: 6 }}>
-                {attachedHyp && (
-                  <span className="attach-chip">
-                    Hypothesis #{attachedHyp.id}: {attachedHyp.title.slice(0, 42)}
-                    <button type="button" className="ghost small" style={{ padding: 0, minHeight: 0, border: "none" }} onClick={() => setAttachedHyp(null)}>
-                      <X size={11} />
-                    </button>
-                  </span>
-                )}
-                {attachedEp && (
-                  <span className="attach-chip">
-                    {attachedEp.method} {attachedEp.path_template}
-                    <button type="button" className="ghost small" style={{ padding: 0, minHeight: 0, border: "none" }} onClick={() => setAttachedEp(null)}>
-                      <X size={11} />
-                    </button>
-                  </span>
-                )}
-              </div>
-            )}
-
-            {attachOpen && (
-              <div className="tac-panel" style={{ padding: 10, maxHeight: 170, overflowY: "auto" }}>
-                <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
-                  <span className="tac-label">Attach Finding / Hypothesis or Endpoint</span>
-                  <button type="button" className="ghost small" onClick={() => setAttachOpen(false)}><X size={11} /></button>
-                </div>
-                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                  {hypotheses.slice(0, 10).map((h) => (
-                    <button
-                      key={`h-${h.id}`}
-                      type="button"
-                      className="chip"
-                      onClick={() => { setAttachedHyp(h); setAttachOpen(false); }}
-                    >
-                      #{h.id} {h.title.slice(0, 32)}
-                    </button>
-                  ))}
-                  {endpoints.slice(0, 8).map((ep) => (
-                    <button
-                      key={`e-${ep.id}`}
-                      type="button"
-                      className="chip"
-                      onClick={() => { setAttachedEp(ep); setAttachOpen(false); }}
-                    >
-                      {ep.method} {ep.path_template}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                sendChatMessage();
-              }}
-              className="row"
-              style={{ gap: 8 }}
-            >
-              <button
-                type="button"
-                className="small ghost"
-                title="Attach hypothesis or endpoint"
-                onClick={() => setAttachOpen((v) => !v)}
-              >
-                <Paperclip size={13} /> Attach
+      {/* Main Flex Body: [Optional History Drawer] + [Full-Width Main Chat] + [Optional Inspector Drawer] */}
+      <div style={{ flex: 1, minHeight: 0, display: "flex", overflow: "hidden" }}>
+        {/* Left Toggleable Chat History Drawer */}
+        {showHistory && (
+          <aside
+            style={{
+              width: 260,
+              minWidth: 260,
+              borderRight: "1px solid var(--border)",
+              background: "var(--bg-base)",
+              display: "flex",
+              flexDirection: "column",
+              minHeight: 0,
+            }}
+          >
+            <div style={{ padding: "10px 12px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span className="tac-label">Conversations</span>
+              <button type="button" className="ghost small" onClick={handleNewChat} disabled={streaming}>
+                <Plus size={12} />
               </button>
-              <input
-                type="text"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                placeholder={attachedHyp ? `Ask to verify or investigate Hypothesis #${attachedHyp.id}…` : "Ask HackBot anything, or attach a finding to verify…"}
-                style={{ flex: 1 }}
-                disabled={streaming}
-              />
-              {streaming ? (
-                <button type="button" className="danger" onClick={() => abortRef.current?.abort()}>
-                  <Square size={12} /> Stop
-                </button>
+            </div>
+            <div style={{ flex: 1, overflowY: "auto", padding: 6, display: "flex", flexDirection: "column", gap: 2 }}>
+              {sessions.length === 0 ? (
+                <div className="empty" style={{ border: "none", padding: 16 }}>No saved chats yet.</div>
               ) : (
-                <button type="submit" className="primary" disabled={!input.trim()}>
-                  <Send size={13} /> Send
-                </button>
-              )}
-            </form>
-          </div>
-        </div>
-
-        {/* Right: Autonomous Activity, HTTP Traffic & Reasoning Dock */}
-        <div className="tac-panel" style={{ padding: 0, display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}>
-          <div style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)", background: "var(--bg-base)", display: "flex", alignItems: "center", gap: 4 }}>
-            <button type="button" className={`page-tab${rightTab === "activity" ? " active" : ""}`} onClick={() => setRightTab("activity")}>
-              <Terminal size={12} /> Activity ({events.length})
-            </button>
-            <button type="button" className={`page-tab${rightTab === "network" ? " active" : ""}`} onClick={() => setRightTab("network")}>
-              <Network size={12} /> HTTP ({httpExchanges.length})
-            </button>
-            <button type="button" className={`page-tab${rightTab === "reasoning" ? " active" : ""}`} onClick={() => setRightTab("reasoning")}>
-              <Brain size={12} /> Thoughts ({thoughts.length})
-            </button>
-          </div>
-
-          <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: 12 }}>
-            {rightTab === "activity" && (
-              events.length === 0 ? (
-                <div className="empty">No autonomous run activity yet. Click Launch agent above to run an autonomous sweep.</div>
-              ) : (
-                <div className="stack" style={{ gap: 4 }}>
-                  {events.slice(-60).reverse().map((evt, idx) => (
-                    <div key={evt.id || idx} className="term-line">
-                      <span className="term-time">{evt.timestamp?.split("T")[1]?.slice(0, 8) || ""}</span>
-                      <span className={`term-tag ${evt.type}`}>[{evt.type}]</span>
-                      <span className="mono xs dim" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {evt.data?.url || evt.data?.title || evt.data?.thought || evt.data?.msg || evt.data?.status || JSON.stringify(evt.data)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )
-            )}
-
-            {rightTab === "network" && (
-              httpExchanges.length === 0 ? (
-                <div className="empty">No HTTP requests captured in this session.</div>
-              ) : (
-                <div className="stack" style={{ gap: 6 }}>
-                  {httpExchanges.map((ex, idx) => (
+                sessions.map((cs) => {
+                  const isActive = cs.id === activeSessionId;
+                  return (
                     <div
-                      key={ex.id || idx}
-                      onClick={() => setSelectedExchange(ex.data)}
-                      className="list-row"
-                      style={{ padding: "6px 8px", border: "1px solid var(--border)", borderRadius: 4 }}
+                      key={cs.id}
+                      onClick={() => handleSelectSession(cs.id)}
+                      className={`list-row${isActive ? " selected" : ""}`}
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-md)",
+                        borderBottom: "none",
+                        gap: 8,
+                      }}
                     >
-                      <div className="row" style={{ gap: 6, minWidth: 0, flex: 1 }}>
-                        <span className={`badge method ${(ex.data?.method || "GET").toLowerCase()}`}>{ex.data?.method}</span>
-                        <span className="mono xs" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{ex.data?.url}</span>
+                      <MessageSquare size={13} style={{ color: isActive ? "var(--crimson)" : "var(--muted)", flexShrink: 0 }} />
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: 12, fontWeight: isActive ? 600 : 500, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {cs.title}
+                        </div>
+                        <div className="mono xs muted">{cs.message_count || 0} msgs</div>
                       </div>
-                      <span className={`badge ${ex.data?.status_code < 400 ? "allowed" : "risk-high"}`}>{ex.data?.status_code}</span>
+                      <button
+                        type="button"
+                        className="ghost small"
+                        style={{ padding: 3, minHeight: 20 }}
+                        title="Delete chat"
+                        onClick={(e) => handleDeleteSession(e, cs.id)}
+                      >
+                        <Trash2 size={11} />
+                      </button>
                     </div>
-                  ))}
-                  {selectedExchange && (
-                    <pre className="dump" style={{ maxHeight: 220, margin: 0 }}>{JSON.stringify(selectedExchange, null, 2)}</pre>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Main Antigravity-Style Full-Screen Chat Canvas */}
+        <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", minHeight: 0, background: "var(--bg-void)" }}>
+          <div ref={chatScrollRef} style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "22px 24px" }}>
+            <div style={{ maxWidth: 860, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18, minHeight: "100%" }}>
+              {messages.length === 0 ? (
+                <div style={{ margin: "auto", textAlign: "center", maxWidth: 520, display: "flex", flexDirection: "column", gap: 14, alignItems: "center" }}>
+                  <div
+                    style={{
+                      width: 44,
+                      height: 44,
+                      borderRadius: 10,
+                      background: "var(--crimson-glow)",
+                      border: "1px solid var(--border-crimson)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      color: "var(--crimson)",
+                    }}
+                  >
+                    <Bot size={22} />
+                  </div>
+                  <div style={{ fontWeight: 700, fontSize: 18 }}>HackBot Security Assistant</div>
+                  <div className="small dim" style={{ lineHeight: 1.55 }}>
+                    Ask about your target's attack surface, attach a hypothesis or endpoint to verify Proof-of-Exploit, or start an autonomous hunt.
+                  </div>
+                  <div className="row" style={{ justifyContent: "center", gap: 8, marginTop: 4 }}>
+                    {[
+                      "Summarize the attack surface & top risks",
+                      "Which endpoints are highest priority for IDOR?",
+                      "Check coverage gaps and suggest next tests",
+                    ].map((q) => (
+                      <button key={q} type="button" className="chip" onClick={() => sendChatMessage(q)}>
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                messages.map((m) => (
+                  <div key={m.id} className={`chat-msg ${m.role}`}>
+                    {m.role === "user" ? (
+                      <>
+                        {m.attachedLabel && (
+                          <div className="attach-chip" style={{ alignSelf: "flex-start", marginBottom: 4 }}>
+                            <Paperclip size={11} /> {m.attachedLabel}
+                          </div>
+                        )}
+                        <div style={{ fontSize: 13.5, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>{m.content}</div>
+                      </>
+                    ) : (
+                      <>
+                        {m.tools && m.tools.length > 0 && (
+                          <div className="stack" style={{ gap: 6, marginBottom: 6 }}>
+                            {m.tools.map((tc) => (
+                              <div key={tc.id} className="chat-tool-card">
+                                <div className="row" style={{ justifyContent: "space-between" }}>
+                                  <span className="mono xs" style={{ fontWeight: 600 }}>
+                                    {tc.status === "ok" ? (
+                                      <CheckCircle2 size={12} style={{ color: "var(--emerald)", verticalAlign: "middle", marginRight: 5 }} />
+                                    ) : tc.status === "error" ? (
+                                      <AlertTriangle size={12} style={{ color: "var(--crimson)", verticalAlign: "middle", marginRight: 5 }} />
+                                    ) : (
+                                      <RotateCw size={12} style={{ color: "var(--cyan)", verticalAlign: "middle", marginRight: 5 }} />
+                                    )}
+                                    {tc.tool} — {tc.target}
+                                  </span>
+                                  <span className="badge">{tc.status}</span>
+                                </div>
+                                {tc.summary && <div className="mono xs dim" style={{ marginTop: 4 }}>{tc.summary}</div>}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {m.retryStatus && (
+                          <div className="mono xs" style={{ color: "var(--amber)" }}>
+                            <RotateCw size={11} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                            {m.retryStatus}
+                          </div>
+                        )}
+
+                        <ChatMessageBody
+                          content={m.content}
+                          thinking={m.thinking}
+                          isThinking={m.isThinking}
+                          streaming={m.streaming && !m.error}
+                          meta={m.meta}
+                        />
+
+                        {m.error && (
+                          <div className="alert err row" style={{ justifyContent: "space-between" }}>
+                            <span className="mono xs">{m.error}</span>
+                            {m.requestPayload && (
+                              <button
+                                type="button"
+                                className="small primary"
+                                onClick={() => sendChatMessage(undefined, m.requestPayload)}
+                              >
+                                <RotateCw size={11} /> Retry
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Centered Composer */}
+          <div style={{ borderTop: "1px solid var(--border)", background: "var(--bg-base)", padding: "12px 24px" }}>
+            <div style={{ maxWidth: 860, margin: "0 auto", display: "flex", flexDirection: "column", gap: 8 }}>
+              {(attachedHyp || attachedEp) && (
+                <div className="row" style={{ gap: 6 }}>
+                  {attachedHyp && (
+                    <span className="attach-chip">
+                      Hypothesis #{attachedHyp.id}: {attachedHyp.title.slice(0, 48)}
+                      <button type="button" className="ghost small" style={{ padding: 0, minHeight: 0, border: "none" }} onClick={() => setAttachedHyp(null)}>
+                        <X size={11} />
+                      </button>
+                    </span>
+                  )}
+                  {attachedEp && (
+                    <span className="attach-chip">
+                      {attachedEp.method} {attachedEp.path_template}
+                      <button type="button" className="ghost small" style={{ padding: 0, minHeight: 0, border: "none" }} onClick={() => setAttachedEp(null)}>
+                        <X size={11} />
+                      </button>
+                    </span>
                   )}
                 </div>
-              )
-            )}
+              )}
 
-            {rightTab === "reasoning" && (
-              thoughts.length === 0 ? (
-                <div className="empty">No autonomous reasoning steps recorded yet.</div>
-              ) : (
-                <div className="stack" style={{ gap: 6 }}>
-                  {thoughts.map((t, idx) => (
-                    <div key={t.id || idx} style={{ padding: "8px 10px", background: "var(--bg-void)", border: "1px solid var(--border)", borderLeft: "2px solid var(--crimson)", borderRadius: 4 }}>
-                      <div className="small">{t.data?.thought}</div>
-                    </div>
-                  ))}
+              {attachOpen && (
+                <div className="tac-panel" style={{ padding: 10, maxHeight: 170, overflowY: "auto" }}>
+                  <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                    <span className="tac-label">Attach Finding / Hypothesis or Endpoint</span>
+                    <button type="button" className="ghost small" onClick={() => setAttachOpen(false)}><X size={11} /></button>
+                  </div>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {hypotheses.slice(0, 12).map((h) => (
+                      <button
+                        key={`h-${h.id}`}
+                        type="button"
+                        className="chip"
+                        onClick={() => { setAttachedHyp(h); setAttachOpen(false); }}
+                      >
+                        #{h.id} {h.title.slice(0, 36)}
+                      </button>
+                    ))}
+                    {endpoints.slice(0, 10).map((ep) => (
+                      <button
+                        key={`e-${ep.id}`}
+                        type="button"
+                        className="chip"
+                        onClick={() => { setAttachedEp(ep); setAttachOpen(false); }}
+                      >
+                        {ep.method} {ep.path_template}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              )
-            )}
+              )}
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  sendChatMessage();
+                }}
+                className="row"
+                style={{ gap: 8 }}
+              >
+                <button
+                  type="button"
+                  className="small ghost"
+                  title="Attach hypothesis or endpoint"
+                  onClick={() => setAttachOpen((v) => !v)}
+                >
+                  <Paperclip size={13} /> Attach
+                </button>
+                <input
+                  type="text"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  placeholder={attachedHyp ? `Ask to verify or investigate Hypothesis #${attachedHyp.id}…` : "Ask HackBot anything, or attach a finding to verify…"}
+                  style={{ flex: 1, minHeight: 36, fontSize: 13 }}
+                  disabled={streaming}
+                />
+                {streaming ? (
+                  <button type="button" className="danger" onClick={() => abortRef.current?.abort()}>
+                    <Square size={12} /> Stop
+                  </button>
+                ) : (
+                  <button type="submit" className="primary" disabled={!input.trim()}>
+                    <Send size={13} /> Send
+                  </button>
+                )}
+              </form>
+            </div>
           </div>
         </div>
+
+        {/* Right Toggleable Inspector Drawer */}
+        {showInspector && (
+          <aside
+            style={{
+              width: 360,
+              minWidth: 320,
+              borderLeft: "1px solid var(--border)",
+              background: "var(--bg-panel)",
+              display: "flex",
+              flexDirection: "column",
+              minHeight: 0,
+            }}
+          >
+            <div style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)", background: "var(--bg-base)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+              <div className="row" style={{ gap: 4 }}>
+                <button type="button" className={`page-tab${rightTab === "activity" ? " active" : ""}`} onClick={() => setRightTab("activity")}>
+                  <Terminal size={12} /> Activity
+                </button>
+                <button type="button" className={`page-tab${rightTab === "network" ? " active" : ""}`} onClick={() => setRightTab("network")}>
+                  <Network size={12} /> HTTP ({httpExchanges.length})
+                </button>
+                <button type="button" className={`page-tab${rightTab === "reasoning" ? " active" : ""}`} onClick={() => setRightTab("reasoning")}>
+                  <Brain size={12} /> Steps
+                </button>
+              </div>
+              <button type="button" className="ghost small" onClick={() => setShowInspector(false)} title="Close inspector">
+                <X size={13} />
+              </button>
+            </div>
+
+            <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: 12 }}>
+              {rightTab === "activity" && (
+                events.length === 0 ? (
+                  <div className="empty">No autonomous run activity yet. Toggle Agent Run to launch a sweep.</div>
+                ) : (
+                  <div className="stack" style={{ gap: 4 }}>
+                    {events.slice(-60).reverse().map((evt, idx) => (
+                      <div key={evt.id || idx} className="term-line">
+                        <span className="term-time">{evt.timestamp?.split("T")[1]?.slice(0, 8) || ""}</span>
+                        <span className={`term-tag ${evt.type}`}>[{evt.type}]</span>
+                        <span className="mono xs dim" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {evt.data?.url || evt.data?.title || evt.data?.thought || evt.data?.msg || evt.data?.status || JSON.stringify(evt.data)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )
+              )}
+
+              {rightTab === "network" && (
+                httpExchanges.length === 0 ? (
+                  <div className="empty">No HTTP requests captured in this session.</div>
+                ) : (
+                  <div className="stack" style={{ gap: 6 }}>
+                    {httpExchanges.map((ex, idx) => (
+                      <div
+                        key={ex.id || idx}
+                        onClick={() => setSelectedExchange(ex.data)}
+                        className="list-row"
+                        style={{ padding: "6px 8px", border: "1px solid var(--border)", borderRadius: 4 }}
+                      >
+                        <div className="row" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                          <span className={`badge method ${(ex.data?.method || "GET").toLowerCase()}`}>{ex.data?.method}</span>
+                          <span className="mono xs" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{ex.data?.url}</span>
+                        </div>
+                        <span className={`badge ${ex.data?.status_code < 400 ? "allowed" : "risk-high"}`}>{ex.data?.status_code}</span>
+                      </div>
+                    ))}
+                    {selectedExchange && (
+                      <pre className="dump" style={{ maxHeight: 220, margin: 0 }}>{JSON.stringify(selectedExchange, null, 2)}</pre>
+                    )}
+                  </div>
+                )
+              )}
+
+              {rightTab === "reasoning" && (
+                thoughts.length === 0 ? (
+                  <div className="empty">No autonomous reasoning steps recorded yet.</div>
+                ) : (
+                  <div className="stack" style={{ gap: 6 }}>
+                    {thoughts.map((t, idx) => (
+                      <div key={t.id || idx} style={{ padding: "8px 10px", background: "var(--bg-void)", border: "1px solid var(--border)", borderLeft: "2px solid var(--crimson)", borderRadius: 4 }}>
+                        <div className="small">{t.data?.thought}</div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              )}
+            </div>
+          </aside>
+        )}
       </div>
     </div>
   );
