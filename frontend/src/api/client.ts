@@ -245,5 +245,10 @@ export const api = {
     req<any>(`/projects/${pid}/rewrite-rules/${rid}`, { method: "DELETE" }),
 
   exportArchive: (pid: number) => req<any>(`/projects/${pid}/archive`),
+
+  // Interactive Streaming Chat
+  getChat: (pid: number, limit = 50) => req<any[]>(`/projects/${pid}/chat?limit=${limit}`),
+  clearChat: (pid: number) => req<any>(`/projects/${pid}/chat`, { method: "DELETE" }),
+  chatStreamUrl: (pid: number) => `${API}/projects/${pid}/chat/stream`,
 };
 

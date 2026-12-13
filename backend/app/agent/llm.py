@@ -605,3 +605,160 @@ async def list_openrouter_models(force_refresh: bool = False) -> dict[str, Any]:
     if cached:
         return {"models": cached, "count": len(cached), "source": "cache"}
     return {"models": list(OPENROUTER_FALLBACK_MODELS), "count": len(OPENROUTER_FALLBACK_MODELS), "source": "fallback"}
+
+
+async def stream_llm_chat(
+    messages: list[dict[str, str]],
+    system_prompt: str,
+    project_id: int | None = None,
+    max_tokens: int = 1600,
+):
+    """Async generator yielding structured dicts: {"kind": "thinking" | "delta", "text": str}.
+
+    Separates reasoning/thinking tokens (OpenRouter/DeepSeek `reasoning_content`,
+    Anthropic `thinking_delta`, or `<think>...</think>` tags) from the final answer.
+    """
+    import json as _json
+
+    provider, key, model = get_configured_provider(project_id)
+    if provider == "none" or not key:
+        return
+
+    clean_msgs = [
+        {"role": m.get("role", "user"), "content": redact_text(m.get("content", ""))[0]}
+        for m in messages
+        if m.get("content", "").strip()
+    ]
+
+    def _split_think_tags(text: str, state: dict[str, bool]):
+        """Split `<think>...</think>` blocks cleanly across streamed chunks."""
+        out: list[tuple[str, str]] = []
+        buf = text
+        while buf:
+            if state["in_think"]:
+                end_idx = buf.find("</think>")
+                if end_idx == -1:
+                    out.append(("thinking", buf))
+                    break
+                if end_idx > 0:
+                    out.append(("thinking", buf[:end_idx]))
+                state["in_think"] = False
+                buf = buf[end_idx + 8 :]
+            else:
+                start_idx = buf.find("<think>")
+                if start_idx == -1:
+                    out.append(("delta", buf))
+                    break
+                if start_idx > 0:
+                    out.append(("delta", buf[:start_idx]))
+                state["in_think"] = True
+                buf = buf[start_idx + 7 :]
+        return out
+
+    think_state = {"in_think": False}
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        if provider in ("openai", "openrouter", "custom"):
+            if provider == "openai":
+                url = "https://api.openai.com/v1/chat/completions"
+                hdrs = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                m = model or "gpt-4o-mini"
+            elif provider == "openrouter":
+                url = OPENROUTER_CHAT_URL
+                hdrs = _openrouter_headers(key)
+                m = model or _default_model_for("openrouter")
+            else:
+                burl = _get_custom_base_url()
+                if not burl:
+                    raise RuntimeError("Custom LLM base URL is not configured")
+                url = burl if burl.endswith("/chat/completions") else f"{burl}/chat/completions"
+                hdrs = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                m = model or _default_model_for("custom")
+
+            payload = {
+                "model": m,
+                "messages": [{"role": "system", "content": system_prompt}] + clean_msgs,
+                "temperature": 0.2,
+                "max_tokens": max_tokens,
+                "stream": True,
+            }
+            async with client.stream("POST", url, headers=hdrs, json=payload) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="ignore")[:300]
+                    raise RuntimeError(f"{provider} HTTP {resp.status_code}: {body}")
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = _json.loads(data)
+                        delta_obj = chunk["choices"][0].get("delta", {})
+                        reasoning = delta_obj.get("reasoning_content") or delta_obj.get("reasoning")
+                        if reasoning:
+                            yield {"kind": "thinking", "text": reasoning}
+                        content = delta_obj.get("content")
+                        if content:
+                            for k, t in _split_think_tags(content, think_state):
+                                if t:
+                                    yield {"kind": k, "text": t}
+                    except Exception:
+                        continue
+
+        elif provider == "anthropic":
+            m = model or "claude-3-5-sonnet-20241022"
+            payload = {
+                "model": m,
+                "system": system_prompt,
+                "messages": clean_msgs,
+                "max_tokens": max_tokens,
+                "stream": True,
+            }
+            async with client.stream(
+                "POST",
+                "https://api.anthropic.com/v1/messages",
+                headers={"x-api-key": key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"},
+                json=payload,
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="ignore")[:300]
+                    raise RuntimeError(f"anthropic HTTP {resp.status_code}: {body}")
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    try:
+                        chunk = _json.loads(line[5:].strip())
+                        if chunk.get("type") == "content_block_delta":
+                            d = chunk.get("delta", {})
+                            if d.get("type") == "thinking_delta" and d.get("thinking"):
+                                yield {"kind": "thinking", "text": d["thinking"]}
+                            elif d.get("text"):
+                                for k, t in _split_think_tags(d["text"], think_state):
+                                    if t:
+                                        yield {"kind": k, "text": t}
+                    except Exception:
+                        continue
+
+        elif provider == "gemini":
+            m = model or "gemini-2.5-flash"
+            prompt_text = "\n\n".join(f"{x['role'].upper()}: {x['content']}" for x in clean_msgs)
+            resp = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={key}",
+                headers={"Content-Type": "application/json"},
+                json={"contents": [{"parts": [{"text": f"{system_prompt}\n\n{prompt_text}"}]}]},
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"gemini HTTP {resp.status_code}: {resp.text[:300]}")
+            parts = resp.json()["candidates"][0]["content"]["parts"]
+            for p in parts:
+                txt = p.get("text", "")
+                if not txt:
+                    continue
+                if p.get("thought"):
+                    yield {"kind": "thinking", "text": txt}
+                else:
+                    for k, t in _split_think_tags(txt, think_state):
+                        if t:
+                            for i in range(0, len(t), 48):
+                                yield {"kind": k, "text": t[i : i + 48]}

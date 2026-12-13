@@ -28,9 +28,7 @@ import { ReportsPage } from "./pages/ReportsPage";
 import { ScopePage } from "./pages/ScopePage";
 import { ProjectSettings } from "./components/ProjectSettings";
 import { ReconPanel } from "./components/ReconPanel";
-
-type View = "portal" | "wizard" | "settings" | "playbooks" | "project";
-type ProjectTab = "ops" | "recon" | "surface" | "findings" | "reports" | "scope" | "settings";
+import { buildPath, navigateTo, parseRoute, type ProjectTab, type View } from "./router";
 
 export function PidPicker({
   pid,
@@ -97,16 +95,32 @@ function SidebarLink({
 }
 
 export default function App() {
-  const [view, setView] = useState<View>("portal");
-  const [projectTab, setProjectTab] = useState<ProjectTab>("ops");
+  const initial = parseRoute(window.location.pathname, window.location.search);
+  const [view, setView] = useState<View>(initial.view);
+  const [projectTab, setProjectTab] = useState<ProjectTab>(initial.projectTab);
 
-  const [pid, setPid] = useState<number>(1);
+  const [pid, setPid] = useState<number>(initial.pid);
   const [projectsList, setProjectsList] = useState<{ id: number; name: string }[]>([]);
   const [currentProjectName, setCurrentProjectName] = useState<string>("");
   const [confirmedFindingsCount, setConfirmedFindingsCount] = useState<number>(0);
   const [surfaceRunId, setSurfaceRunId] = useState<string | undefined>(undefined);
   const [health, setHealth] = useState<"checking" | "ok" | "down">("checking");
   const [cmdOpen, setCmdOpen] = useState(false);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseRoute(window.location.pathname, window.location.search);
+      setView(next.view);
+      setProjectTab(next.projectTab);
+      if (next.view === "project") setPid(next.pid);
+    };
+    window.addEventListener("popstate", onPopState);
+    // Normalize bare "/" to "/projects" without adding extra history entry
+    if (window.location.pathname === "/") {
+      window.history.replaceState({}, "", buildPath("portal"));
+    }
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -148,22 +162,20 @@ export default function App() {
   }, [pid, view]);
 
   const openPortal = () => {
-    setView("portal");
+    navigateTo("portal");
     refreshProjects();
   };
 
-  const openProject = (id: number) => {
+  const openProject = (id: number, tab: ProjectTab = "ops", search: string = "") => {
     setPid(id);
     setSurfaceRunId(undefined);
     const proj = projectsList.find((p) => p.id === id);
     if (proj) setCurrentProjectName(proj.name);
-    setProjectTab("ops");
-    setView("project");
+    navigateTo("project", id, tab, search);
   };
 
-  const openTab = (tab: ProjectTab) => {
-    setProjectTab(tab);
-    setView("project");
+  const openTab = (tab: ProjectTab, search: string = "") => {
+    navigateTo("project", pid, tab, search);
   };
 
   const isGlobalView = view !== "project";
@@ -196,6 +208,7 @@ export default function App() {
                     setSurfaceRunId(undefined);
                     const p = projectsList.find((x) => x.id === id);
                     if (p) setCurrentProjectName(p.name);
+                    navigateTo("project", id, projectTab);
                   }}
                   style={{ minWidth: 180 }}
                 >
@@ -231,7 +244,7 @@ export default function App() {
         projects={projectsList}
         onSelectProject={(id) => openProject(id)}
         onSelectTab={(tab) => openTab(tab)}
-        onSelectGlobal={(v) => setView(v)}
+        onSelectGlobal={(v) => navigateTo(v)}
       />
 
       <div className="app-body">
@@ -249,13 +262,13 @@ export default function App() {
                 icon={<BookOpen size={16} />}
                 label="Playbooks"
                 active={view === "playbooks"}
-                onClick={() => setView("playbooks")}
+                onClick={() => navigateTo("playbooks")}
               />
               <SidebarLink
                 icon={<SlidersHorizontal size={16} />}
                 label="Global settings"
                 active={view === "settings"}
-                onClick={() => setView("settings")}
+                onClick={() => navigateTo("settings")}
               />
             </div>
           ) : (
@@ -266,26 +279,26 @@ export default function App() {
                   icon={<Terminal size={16} />}
                   label="Operations"
                   active={projectTab === "ops"}
-                  onClick={() => setProjectTab("ops")}
+                  onClick={() => openTab("ops")}
                 />
                 <SidebarLink
                   icon={<Radar size={16} />}
                   label="Recon"
                   active={projectTab === "recon"}
-                  onClick={() => setProjectTab("recon")}
+                  onClick={() => openTab("recon")}
                 />
                 <SidebarLink
                   icon={<Globe2 size={16} />}
                   label="Surface"
                   active={projectTab === "surface"}
-                  onClick={() => setProjectTab("surface")}
+                  onClick={() => openTab("surface")}
                 />
                 <SidebarLink
                   icon={<ShieldAlert size={16} />}
                   label="Findings"
                   active={projectTab === "findings"}
                   count={confirmedFindingsCount}
-                  onClick={() => setProjectTab("findings")}
+                  onClick={() => openTab("findings")}
                 />
               </div>
 
@@ -295,7 +308,7 @@ export default function App() {
                   icon={<FileText size={16} />}
                   label="Reports"
                   active={projectTab === "reports"}
-                  onClick={() => setProjectTab("reports")}
+                  onClick={() => openTab("reports")}
                 />
               </div>
 
@@ -305,13 +318,13 @@ export default function App() {
                   icon={<ShieldCheck size={16} />}
                   label="Scope"
                   active={projectTab === "scope"}
-                  onClick={() => setProjectTab("scope")}
+                  onClick={() => openTab("scope")}
                 />
                 <SidebarLink
                   icon={<Settings2 size={16} />}
                   label="Project settings"
                   active={projectTab === "settings"}
-                  onClick={() => setProjectTab("settings")}
+                  onClick={() => openTab("settings")}
                 />
               </div>
 
@@ -325,12 +338,12 @@ export default function App() {
                 <SidebarLink
                   icon={<BookOpen size={16} />}
                   label="Playbooks"
-                  onClick={() => setView("playbooks")}
+                  onClick={() => navigateTo("playbooks")}
                 />
                 <SidebarLink
                   icon={<SlidersHorizontal size={16} />}
                   label="Global settings"
-                  onClick={() => setView("settings")}
+                  onClick={() => navigateTo("settings")}
                 />
               </div>
             </>
@@ -342,7 +355,7 @@ export default function App() {
           {view === "portal" && (
             <ProjectsPortal
               onSelectProject={(id) => openProject(id)}
-              onNewProject={() => setView("wizard")}
+              onNewProject={() => navigateTo("wizard")}
             />
           )}
 
@@ -383,7 +396,7 @@ export default function App() {
                   pid={pid}
                   onOpenSurface={(runId) => {
                     setSurfaceRunId(runId);
-                    setProjectTab("surface");
+                    openTab("surface");
                   }}
                 />
               )}
@@ -391,14 +404,14 @@ export default function App() {
                 <SurfaceAndTools
                   pid={pid}
                   initialRunId={surfaceRunId}
-                  onNavigateToOps={() => setProjectTab("ops")}
+                  onNavigateToOps={() => openTab("ops")}
                 />
               )}
               {projectTab === "findings" && (
                 <FindingsWorkspace
                   pid={pid}
                   onFindingsCountUpdate={setConfirmedFindingsCount}
-                  onNavigateToOps={() => setProjectTab("ops")}
+                  onNavigateToOps={(search?: string) => openTab("ops", search || "")}
                 />
               )}
               {projectTab === "reports" && <ReportsPage pid={pid} />}

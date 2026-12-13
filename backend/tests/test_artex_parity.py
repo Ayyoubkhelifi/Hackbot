@@ -406,3 +406,28 @@ def test_exploration_lineage_compaction_llm_pool_and_rewrite(client: TestClient)
 
     sq = client.post(f"/projects/{pid}/side-question", json={"question": "How is coverage?"}).json()
     assert "Project #" in sq["answer"]
+
+
+def test_interactive_chat_stream_and_clear(client: TestClient):
+    pid = _make_project(client, "chat-proj")
+    h = client.post(
+        f"/projects/{pid}/hypotheses",
+        json={"title": "Test SQLi on /search", "category": "SQLi"},
+    ).json()
+
+    r = client.post(
+        f"/projects/{pid}/chat/stream",
+        json={"message": "Verify this hypothesis", "hypothesis_id": h["id"], "action": "verify"},
+    )
+    assert r.status_code == 200
+    body = r.text
+    assert "event: tool_call" in body
+    assert "event: delta" in body
+    assert "event: done" in body
+
+    hist = client.get(f"/projects/{pid}/chat").json()
+    assert len(hist) >= 2
+
+    clr = client.delete(f"/projects/{pid}/chat")
+    assert clr.status_code == 200
+    assert client.get(f"/projects/{pid}/chat").json() == []

@@ -883,3 +883,240 @@ def restore_archive_endpoint(body: ArchiveRestoreIn, s: Session = Depends(get_se
         return restore_project_archive(s, body.archive, new_name=body.new_name)
     except ValueError as ex:
         raise HTTPException(400, str(ex))
+
+
+# ---------- 12. Interactive Streaming Agent Chat ----------
+class ChatStreamIn(BaseModel):
+    message: str
+    hypothesis_id: Optional[int] = None
+    endpoint_id: Optional[int] = None
+    recon_note: str = ""
+    action: str = "chat"  # chat | verify
+    retry: bool = False
+
+
+@router.delete("/projects/{pid}/chat")
+def clear_project_chat(pid: int, s: Session = Depends(get_session)):
+    from backend.app.db.models import ChatMessage
+
+    _require_project(s, pid)
+    rows = s.exec(select(ChatMessage).where(ChatMessage.project_id == pid)).all()
+    for r in rows:
+        s.delete(r)
+    s.commit()
+    return {"cleared": len(rows)}
+
+
+@router.post("/projects/{pid}/chat/stream")
+async def stream_project_chat(pid: int, body: ChatStreamIn, s: Session = Depends(get_session)):
+    import asyncio
+    from fastapi.responses import StreamingResponse
+    from backend.app.agent.llm import get_configured_provider, stream_llm_chat
+    from backend.app.db.models import ChatMessage, ScopeRule
+
+    proj = _require_project(s, pid)
+    user_text = (body.message or "").strip()
+    if not user_text:
+        raise HTTPException(400, "message is required")
+
+    # Build attached context summary
+    ctx_parts: list[str] = []
+    attached_hyp = s.get(Hypothesis, body.hypothesis_id) if body.hypothesis_id else None
+    if attached_hyp and attached_hyp.project_id == pid:
+        ctx_parts.append(
+            f"[Attached Hypothesis #{attached_hyp.id}] Title: {attached_hyp.title} | "
+            f"Category: {attached_hyp.category} | Status: {attached_hyp.status} | "
+            f"POE: {attached_hyp.poe_level} | Rationale: {(attached_hyp.rationale or '')[:600]}"
+        )
+    attached_ep = s.get(Endpoint, body.endpoint_id) if body.endpoint_id else None
+    if attached_ep:
+        asset = s.get(Asset, attached_ep.asset_id)
+        if asset and asset.project_id == pid:
+            ctx_parts.append(
+                f"[Attached Endpoint #{attached_ep.id}] {attached_ep.method} "
+                f"{asset.scheme}://{asset.host}{attached_ep.path_template} (example: {attached_ep.raw_path_example})"
+            )
+    if body.recon_note.strip():
+        ctx_parts.append(f"[Attached Recon Context] {body.recon_note.strip()[:800]}")
+
+    display_user = user_text
+    if ctx_parts and not body.retry:
+        display_user = f"{user_text}\n\n" + "\n".join(ctx_parts)
+
+    if not body.retry:
+        s.add(ChatMessage(project_id=pid, role="user", content=display_user[:4000]))
+        s.commit()
+
+    # Load recent chat history + project snapshot
+    history_rows = s.exec(
+        select(ChatMessage).where(ChatMessage.project_id == pid).order_by(ChatMessage.id.desc()).limit(12)
+    ).all()
+    llm_messages = [
+        {"role": "assistant" if r.role == "agent" else r.role, "content": r.content}
+        for r in reversed(history_rows)
+        if r.role in ("user", "agent", "assistant")
+    ]
+    if not llm_messages:
+        llm_messages = [{"role": "user", "content": display_user}]
+
+    scope_rules = s.exec(select(ScopeRule).where(ScopeRule.project_id == pid)).all()
+    hyps_all = s.exec(select(Hypothesis).where(Hypothesis.project_id == pid)).all()
+    eps_count = len(
+        s.exec(
+            select(Endpoint).join(Asset, Endpoint.asset_id == Asset.id).where(Asset.project_id == pid)
+        ).all()
+    )
+
+    system_prompt = (
+        f"You are HackBot, an offensive security testing assistant for project '{proj.name}' (#{pid}).\n"
+        f"Scope rules: {', '.join(f'{r.rule_type}:{r.pattern}' for r in scope_rules[:10]) or 'none'}.\n"
+        f"Current state: {eps_count} endpoints mapped, {len(hyps_all)} hypotheses "
+        f"({sum(1 for h in hyps_all if h.status == 'confirmed')} confirmed).\n"
+        "Be concise, technical, and actionable. Never fabricate HTTP responses or claim a finding is confirmed without evidence."
+    )
+
+    def _sse(event_name: str, data_obj: dict[str, Any]) -> str:
+        return f"event: {event_name}\ndata: {json.dumps(data_obj)}\n\n"
+
+    async def event_generator():
+        import time as _time
+        t_start = _time.monotonic()
+        tool_notes: list[str] = []
+        full_reply_parts: list[str] = []
+        full_thinking_parts: list[str] = []
+
+        # Optional inline verification / probe step when requested or when verifying an attached hypothesis
+        wants_verify = (
+            body.action == "verify"
+            or (attached_hyp is not None and any(w in user_text.lower() for w in ("verify", "retest", "check", "prove", "test")))
+        )
+        if wants_verify and attached_hyp is not None:
+            yield _sse("thinking", {"text": f"Running deterministic verification for Hypothesis #{attached_hyp.id} ({attached_hyp.title})...\n"})
+            full_thinking_parts.append(f"Running deterministic verification for Hypothesis #{attached_hyp.id} ({attached_hyp.title})...\n")
+            yield _sse("tool_call", {
+                "id": f"tc-{attached_hyp.id}",
+                "tool": "verify_hypothesis",
+                "target": f"Hypothesis #{attached_hyp.id}: {attached_hyp.title}",
+            })
+            try:
+                from backend.app.agent.orchestrator import orchestrator
+                v_res = await orchestrator.verify_hypothesis_with_agent(attached_hyp.id)
+                tool_notes.append(f"Verification result: {json.dumps(v_res)}")
+                yield _sse("tool_result", {
+                    "id": f"tc-{attached_hyp.id}",
+                    "status": "ok",
+                    "summary": f"Status: {v_res.get('status', 'checked')} · {v_res.get('summary', v_res.get('verdict', 'completed'))}",
+                    "detail": v_res,
+                })
+            except Exception as ex:
+                yield _sse("tool_result", {
+                    "id": f"tc-{attached_hyp.id}",
+                    "status": "error",
+                    "summary": str(ex),
+                })
+
+        # Stream LLM response with retry loop on transient failures
+        prov, key, model = get_configured_provider(pid, s)
+        if prov == "none" or not key:
+            think_text = (
+                f"Inspecting project #{pid} ({proj.name}): {len(scope_rules)} scope rule(s), "
+                f"{eps_count} mapped endpoint(s), {len(hyps_all)} hypothesis/hypotheses.\n"
+            )
+            full_thinking_parts.append(think_text)
+            yield _sse("thinking", {"text": think_text})
+            await asyncio.sleep(0.05)
+
+            fallback_lines = [
+                f"### Analysis for **{proj.name}**\n",
+                f"- **Scope**: {len(scope_rules)} rule(s) configured\n",
+                f"- **Attack Surface**: {eps_count} endpoint(s) discovered\n",
+                f"- **Findings**: {len(hyps_all)} hypothesis/hypotheses ({sum(1 for h in hyps_all if h.status == 'confirmed')} confirmed)\n",
+            ]
+            if attached_hyp:
+                fallback_lines.append(
+                    f"\n#### Attached Hypothesis #{attached_hyp.id}\n"
+                    f"- **Status**: `{attached_hyp.status}` · **POE**: `{attached_hyp.poe_level}`\n"
+                    f"- **Rationale**: {attached_hyp.rationale or 'No rationale recorded yet.'}\n"
+                )
+            if attached_ep:
+                fallback_lines.append(
+                    f"\n#### Attached Endpoint #{attached_ep.id}\n"
+                    f"`{attached_ep.method} {attached_ep.path_template}`\n"
+                )
+            if tool_notes:
+                fallback_lines.append(f"\n#### Verification Output\n```json\n{tool_notes[0]}\n```\n")
+            fallback_lines.append(
+                "\n> *Heuristic mode active (no LLM API key configured in Settings).*"
+            )
+            text = "".join(fallback_lines)
+            for i in range(0, len(text), 32):
+                chunk = text[i : i + 32]
+                full_reply_parts.append(chunk)
+                yield _sse("delta", {"text": chunk})
+                await asyncio.sleep(0.01)
+        else:
+            augmented_msgs = list(llm_messages)
+            if tool_notes:
+                augmented_msgs.append({"role": "system", "content": "\n".join(tool_notes)})
+
+            max_attempts = 2
+            last_err = ""
+            succeeded = False
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    async for item in stream_llm_chat(augmented_msgs, system_prompt, project_id=pid):
+                        kind = item.get("kind", "delta")
+                        txt = item.get("text", "")
+                        if not txt:
+                            continue
+                        if kind == "thinking":
+                            full_thinking_parts.append(txt)
+                            yield _sse("thinking", {"text": txt})
+                        else:
+                            full_reply_parts.append(txt)
+                            yield _sse("delta", {"text": txt})
+                    succeeded = True
+                    break
+                except Exception as ex:
+                    last_err = str(ex)
+                    if attempt < max_attempts:
+                        yield _sse("retry", {"attempt": attempt, "max_attempts": max_attempts, "reason": last_err})
+                        await asyncio.sleep(1.0)
+            if not succeeded:
+                yield _sse("error", {"error": last_err or "LLM stream failed", "retryable": True})
+                return
+
+        latency_ms = int((_time.monotonic() - t_start) * 1000)
+        final_text = "".join(full_reply_parts).strip()
+        thinking_text = "".join(full_thinking_parts).strip()
+        persisted_body = (
+            f"<!--THINKING-->{thinking_text}<!--/THINKING-->\n{final_text}"
+            if thinking_text
+            else final_text
+        )
+        if final_text:
+            with get_session_direct() as db_s:
+                msg = ChatMessage(project_id=pid, role="agent", content=persisted_body[:8000])
+                db_s.add(msg)
+                db_s.commit()
+                db_s.refresh(msg)
+                yield _sse("done", {
+                    "message_id": msg.id,
+                    "provider": prov,
+                    "model": model or "heuristic",
+                    "latency_ms": latency_ms,
+                })
+        else:
+            yield _sse("done", {
+                "message_id": None,
+                "provider": prov,
+                "model": model or "heuristic",
+                "latency_ms": latency_ms,
+            })
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+def get_session_direct():
+    from backend.app.db.session import get_db_session
+    return get_db_session()

@@ -16,10 +16,11 @@ function extractSeverity(h: any): string {
 export function FindingsWorkspace({
   pid,
   onFindingsCountUpdate,
+  onNavigateToOps,
 }: {
   pid: number;
   onFindingsCountUpdate?: (count: number) => void;
-  onNavigateToOps?: () => void;
+  onNavigateToOps?: (search?: string) => void;
 }) {
   const [subTab, setSubTab] = useState<FindingTab>("triage");
   const [hypotheses, setHypotheses] = useState<any[]>([]);
@@ -445,8 +446,19 @@ export function FindingsWorkspace({
                   <button type="button" className="small primary" onClick={handleAutoVerify} disabled={busy}>
                     <CheckCircle2 size={12} /> Auto-verify
                   </button>
-                  <button type="button" className="small" onClick={handleInvestigateMore} disabled={busy}>
-                    <Zap size={12} /> Investigate
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={busy}
+                    onClick={() => {
+                      if (onNavigateToOps) {
+                        onNavigateToOps(`hypothesis=${selectedHyp}`);
+                      } else {
+                        handleInvestigateMore();
+                      }
+                    }}
+                  >
+                    <Zap size={12} /> Investigate in Chat
                   </button>
                 </div>
               </div>
